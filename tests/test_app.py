@@ -46,7 +46,32 @@ def test_chart_exports_on_demand():
   assert title in html or json.dumps(title) in html
   assert 'plotly.js v' in html and 'Plotly.newPlot(' in html
 
+def test_upload_quality_and_comparison():
+ at=AppTest.from_file(str(ROOT/'app.py'),default_timeout=30).run()
+ def upload(content):
+  at.file_uploader[0].upload('table.csv',content,'text/csv').run()
+  next(b for b in at.button if b.label=='开始处理上传数据').click().run()
+  assert not at.exception,[e.message for e in at.exception]
+  assert any(b.label=='下载质量报告 HTML' for b in at.download_button)
+ upload(b'province,year,total_mt\nBeijing,2018,1\nTianjin,2020,2\nHebei,2020,3\n')
+ assert at.session_state['result']['quality']['expected']==9
+ at.sidebar.radio[0].set_value('04  结果展示').run()
+ at.toggle[0].set_value(True).run()
+ assert not at.exception,[e.message for e in at.exception]
+ at.multiselect[0].set_value(['河北','北京']).run()
+ at.slider[0].set_range(2019,2020).run()
+ assert not at.exception,[e.message for e in at.exception]
+ view=next(d.value for d in at.dataframe if list(d.value.columns)==['年份','河北','北京'])
+ assert view['年份'].tolist()==[2019,2020] and view['北京'].isna().all()
+ assert view['河北'].iloc[-1]==3 and any('下载对比' in b.label for b in at.download_button)
+ at.sidebar.radio[0].set_value('01  上传数据').run()
+ upload(b'province,year,total_mt\nUnknown,invalid,-1\n')
+ assert at.session_state['result']['quality']['expected']==0
+ at.sidebar.radio[0].set_value('05  云端与 Docker').run()
+ assert not at.exception and any('成果包ZIP' in b.label for b in at.download_button)
+
 if __name__=='__main__':
  test_demo_navigation()
  test_chart_exports_on_demand()
- print('App navigation, growth selection and deferred chart exports passed')
+ test_upload_quality_and_comparison()
+ print('Navigation, deferred charts, upload diagnostics and comparison passed')

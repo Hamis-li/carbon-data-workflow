@@ -3,7 +3,8 @@ import base64
 from pathlib import Path
 import pandas as pd
 import streamlit as st
-from pipeline import process_file,safe_csv,build_exports,with_growth_threshold,COLUMNS
+from pipeline import process_file,safe_csv,build_exports,with_growth_threshold,COLUMNS,ISSUE_COLUMNS
+from quality import quality_html,quality_sections
 from charts import trend,ranking,province_map,heatmap,scatter
 
 ROOT=Path(__file__).resolve().parent
@@ -38,7 +39,7 @@ def change_stage(value):st.session_state.stage=value
 def table(records,columns=None,height=None):
  df=pd.DataFrame(records,columns=columns) if not records else pd.DataFrame(records)
  if columns:df=df.reindex(columns=columns)
- cfg={k:st.column_config.NumberColumn(LABELS.get(k,k),format='%d') for k in ['year','province_code','source_row'] if k in df.columns}
+ cfg={k:st.column_config.NumberColumn(LABELS.get(k,k),format='%d') for k in ['year','province_code','source_row'] if k in df.columns and pd.api.types.is_numeric_dtype(df[k])}
  cfg.update({k:st.column_config.NumberColumn(LABELS.get(k,k),format='%.4f') for k in ['total_mt','coal_mt','oil_mt','gas_mt','cement_mt','growth_pct','yoy_pct'] if k in df.columns})
  for k in df.columns:
   if k not in cfg:cfg[k]=st.column_config.Column(LABELS.get(k,k))
@@ -95,6 +96,12 @@ else:
  records=result['records'];a=result['analysis'];df=pd.DataFrame(records,columns=COLUMNS)
  if stage==1:
   for c,label,value in zip(st.columns(4),['原始提取','本次保留','单独列出','服务器处理时间'],[str(result['summary']['input'])+'条',str(result['summary']['kept'])+'条',str(result['summary']['excluded'])+'条',f'{result["run"]["ms"]:.0f}毫秒']):c.metric(label,value)
+  st.subheader('数据质量报告')
+  st.download_button('下载质量报告 HTML',quality_html(result),'数据质量报告.html','text/html',on_click='ignore',width='stretch')
+  for title,lines,rows in quality_sections(result):
+   with st.expander(title,expanded=title=='清洗结果' or (title=='按原因和原表定位' and bool(rows))):
+    for line in lines:st.write(line)
+    if rows:table(rows,height=260 if len(rows)>7 else None)
   st.subheader('每一步，都有记录')
   for c,s in zip(st.columns(3),result['stages']):
    with c:st.markdown('**✓ '+s['title']+'**');st.write(s['detail']);st.caption(f'本次用时约{s["ms"]:.0f}毫秒')
@@ -109,9 +116,9 @@ else:
   st.subheader('原始表的样子')
   preview=pd.DataFrame([[str(v) if v is not None else '' for v in row] for row in result['raw_preview']]);st.dataframe(preview,width='stretch',hide_index=True)
   st.subheader('需要注意的记录')
-  if result['issues']:table(result['issues'],['province','year','source_sheet','source_row','reason'])
+  if result['issues']:table(result['issues'],ISSUE_COLUMNS)
   else:st.success('本次没有发现需要隔离或合并的记录。没有问题也会如实显示为0。')
-  st.download_button('下载问题清单CSV',safe_csv(result['issues'],['province','year','source_sheet','source_row','reason']),'问题清单.csv')
+  st.download_button('下载问题清单CSV',safe_csv(result['issues'],ISSUE_COLUMNS),'问题清单.csv','text/csv',on_click='ignore')
  elif stage==2:
   st.markdown('**统一省名 → 整数年份 → 百万吨单位 → 按省份、年份排序**')
   term=st.text_input('搜索省份或年份',placeholder='例如：北京 / 2022')
@@ -139,6 +146,8 @@ else:
   for c,label,value in zip(st.columns(4),[f'{year}年已知地区合计','该年有值地区','年份范围','末年符合条件'],[f'{selected.total_mt.sum():,.2f}百万吨',f'{len(selected)}/34',f'{a["years"][0]}—{a["latest"]}',f'{len(focus)}个' if a['base'] else '缺少五年对比']):c.metric(label,value)
   if any(not r['complete'] for r in a['annual']):st.warning('各年地区覆盖不一致。合计只表示各年已知地区相加，不能把变化全部解释为排放变化。')
   st.subheader('01 时间变化');chart(trend(records,province),'01_年度变化')
+  from research import render_comparison
+  st.fragment(render_comparison)(records,a['provinces'],a['years'],chart)
   st.subheader('02 省级比较');chart(ranking(records,year),'02_省级排名')
   st.subheader('03 地图表达');st.caption('悬停浅色圆点查看省份数据。灰色为无数据，不能当作零。');chart(province_map(records,year),'03_省级地图')
   st.subheader('04 各省各年一起看');chart(heatmap(records,a),'04_时序热力图')
@@ -166,6 +175,7 @@ else:
    st.code('docker compose up --build\n# 浏览器打开 http://localhost:8501',language='bash')
    st.caption('当前未向镜像仓库发布镜像。Docker不会自动增加算力，也不能代替大数据计算。')
   st.subheader('保存本次成果')
+  st.caption('成果包包含离线数据质量报告和完整问题清单，便于按工作表和位置回查原始数据。')
   if a['base']:
    st.caption(f'末年统计沿用结果展示的筛选条件：五年累计增长超过{a["growth_threshold_pct"]}%，末年排放量不低于第75百分位数。')
   package,report=build_exports(result)
