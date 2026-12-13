@@ -1,7 +1,7 @@
 """Shared server-side pipeline for Streamlit, tests and Docker."""
 from __future__ import annotations
 import csv,hashlib,io,json,math,time,uuid,zipfile
-from datetime import date,datetime,time as clock_time,timezone
+from datetime import date,datetime,time as clock_time,timedelta,timezone
 import pandas as pd
 import openpyxl
 
@@ -110,7 +110,9 @@ def clean_records(raw,unit='mt'):
    # Compare in input units. The absolute tolerance is one tonne in both formats.
    tolerance=max(1e-6*units_per_mt,vals['total_mt']*1e-6)
    difference=abs(parts_total-vals['total_mt'])
-   if difference>tolerance and not math.isclose(difference,tolerance,rel_tol=1e-10):
+   # Allow for rounding the four components and summing them at the scale of the totals.
+   roundoff=4*math.ulp(max(parts_total,vals['total_mt']))
+   if difference>tolerance+roundoff:
     issue(r,'四项之和与总量不一致');continue
   elif vals['total_mt'] is None:
    issue(r,'总量缺失且分项不完整，未填0');continue
@@ -129,9 +131,14 @@ def clean_records(raw,unit='mt'):
  records.sort(key=lambda r:(r['province_code'],r['year']))
  return records,issues,changes
 
+def percent_change(current, previous):
+ if previous<=0:return None
+ value=(current-previous)/previous*100
+ return value if math.isfinite(value) else None
+
 def growth_exceeds(value, threshold):
  # A mathematically exact 10% can be represented as 10.000000000000009%.
- return value is not None and value>threshold and not math.isclose(value,threshold,rel_tol=0,abs_tol=1e-12)
+ return value is not None and math.isfinite(value) and value>threshold and not math.isclose(value,threshold,rel_tol=0,abs_tol=1e-12)
 
 def with_growth_threshold(analysis, growth_pct):
  """Update the selection for plots and exports without recomputing annual totals."""
@@ -162,8 +169,7 @@ def analyse(records):
 
  def change(row,year):
   earlier=by_year.get(year,{}).get(row['province'])
-  if earlier and earlier['total_mt']>0:
-   return (row['total_mt']-earlier['total_mt'])/earlier['total_mt']*100
+  if earlier:return percent_change(row['total_mt'],earlier['total_mt'])
 
  features=[{**r,'growth_pct':change(r,base),'yoy_pct':change(r,latest-1)} for r in recent.values()]
  features.sort(key=lambda r:-r['total_mt'])
@@ -186,6 +192,7 @@ def json_safe(value):
  if isinstance(value,dict):return {k:json_safe(v) for k,v in value.items()}
  if isinstance(value,list):return [json_safe(v) for v in value]
  if isinstance(value,(date,clock_time)):return value.isoformat()
+ if isinstance(value,timedelta):return str(value)
  if isinstance(value,float) and not math.isfinite(value):return None
  return value
 

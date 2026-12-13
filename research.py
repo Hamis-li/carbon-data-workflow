@@ -1,7 +1,7 @@
 """Paired-year attribution and explicit controlled quality experiments."""
 from __future__ import annotations
 import pandas as pd
-from pipeline import PARTS, clean_records, growth_exceeds
+from pipeline import PARTS, clean_records, growth_exceeds, percent_change
 
 LABELS=dict(zip(PARTS,['煤','石油','天然气','水泥']))
 
@@ -15,8 +15,8 @@ def compare(records: list[dict], start: int, end: int) -> dict:
     rows=[]
     for name in names:
         a,b=left.loc[name],right.loc[name]
-        delta=float(b.total_mt-a.total_mt)
-        rows.append({'省份':name,'起年总量':float(a.total_mt),'末年总量':float(b.total_mt),'增加量':delta,'累计增长率':float((b.total_mt/a.total_mt-1)*100) if a.total_mt>0 else None})
+        previous,current=float(a.total_mt),float(b.total_mt)
+        rows.append({'省份':name,'起年总量':previous,'末年总量':current,'增加量':current-previous,'累计增长率':percent_change(current,previous)})
     rows.sort(key=lambda r:-r['增加量'])
     positive=sum(max(0,r['增加量']) for r in rows)
     negative=sum(min(0,r['增加量']) for r in rows)

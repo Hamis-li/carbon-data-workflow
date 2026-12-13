@@ -1,5 +1,5 @@
 import csv,io,json,sys,unittest,zipfile
-from datetime import datetime
+from datetime import datetime,timedelta
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from pipeline import process_file,clean_records,analyse,province_name,with_growth_threshold,build_exports
@@ -38,6 +38,19 @@ class PipelineTests(unittest.TestCase):
      if keep:
       self.assertEqual(records[0]['total_mt'],total/1_000_000)
       self.assertEqual(changes['converted'],int(unit=='tonnes'))
+ def test_roundoff_at_absolute_and_relative_limits(self):
+  for total,coal,oil,keep in [
+   (540_000,286_000,253_999,True),
+   (540_000,286_000,253_998.9999,False),
+   (259_000_000,259_000_259,0,True),
+   (259_000_000,259_000_259.0001,0,False),
+  ]:
+   for unit,scale in [('tonnes',1),('mt',1_000_000)]:
+    with self.subTest(total=total,unit=unit,keep=keep):
+     row=dict(province='北京',year=2022,total_mt=total/scale,coal_mt=coal/scale,oil_mt=oil/scale,gas_mt=0,cement_mt=0)
+     records,issues,_=clean_records([row],unit)
+     self.assertEqual(bool(records),keep)
+     self.assertEqual(bool(issues),not keep)
  def test_overflow_is_not_a_derived_total(self):
   row=dict(province='北京',year=2022,coal_mt=1e308,oil_mt=1e308,gas_mt=0,cement_mt=0)
   records,issues,changes=clean_records([row])
@@ -55,12 +68,29 @@ class PipelineTests(unittest.TestCase):
   self.assertEqual([r['地区数量'] for r in sensitivity(records,2022)],[1,0,0,0])
   self.assertTrue(with_growth_threshold(a,5)['features'][0]['focus'])
   self.assertFalse(a['features'][0]['focus'])
+ def test_overflowing_growth_is_missing_and_never_selected(self):
+  from research import compare,sensitivity
+  raw='province,year,total_mt\n北京,2017,1e-308\n北京,2021,1e-306\n北京,2022,50\n'
+  result=process_file(raw.encode(),'data.csv')
+  row=result['analysis']['features'][0]
+  self.assertIsNone(row['growth_pct'])
+  self.assertIsNone(row['yoy_pct'])
+  self.assertFalse(row['focus'])
+  paired=compare(result['records'],2017,2022)
+  self.assertIsNone(paired['regions'][0]['累计增长率'])
+  self.assertFalse(paired['focus'])
+  self.assertEqual([r['地区数量'] for r in sensitivity(result['records'],2022)],[0,0,0,0])
+  package,report=build_exports(result)
+  self.assertEqual(json.loads(report)['analysis']['features'][0],row)
+  with zipfile.ZipFile(io.BytesIO(package)) as z:
+   exported=next(csv.DictReader(io.StringIO(z.read('末年统计.csv').decode('utf-8-sig'))))
+   self.assertEqual((exported['growth_pct'],exported['yoy_pct'],exported['focus']),('','','False'))
  def test_export_keeps_selected_threshold_and_excel_dates(self):
   import openpyxl
   wb=openpyxl.Workbook()
-  wb.active.append(['province','year','total_mt','updated'])
+  wb.active.append(['province','year','total_mt','updated','elapsed'])
   for year,value in [(2017,100),(2022,115)]:
-   wb.active.append(['北京',year,value,datetime(2023,1,2)])
+   wb.active.append(['北京',year,value,datetime(2023,1,2),timedelta(hours=25)])
   data=io.BytesIO()
   wb.save(data)
   result=process_file(data.getvalue(),'data.xlsx')
@@ -72,7 +102,7 @@ class PipelineTests(unittest.TestCase):
    rows=list(csv.DictReader(io.StringIO(z.read('末年统计.csv').decode('utf-8-sig'))))
    self.assertEqual(rows[0]['focus'],'False')
   saved=json.loads(report)
-  self.assertEqual(saved['raw_preview'][1][-1],'2023-01-02T00:00:00')
+  self.assertEqual(saved['raw_preview'][1][-2:],['2023-01-02T00:00:00','1 day, 1:00:00'])
   self.assertEqual(saved['analysis']['growth_threshold_pct'],20)
   self.assertFalse(saved['analysis']['features'][0]['focus'])
  def test_bad_input(self):
