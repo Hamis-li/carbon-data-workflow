@@ -32,19 +32,31 @@ def number(value):
  except (TypeError,ValueError):return float('nan')
 
 def tabular_rows(table,sheet):
- if len(table)<2:raise ValueError('文件没有数据记录。')
- header=[str(v or '').strip().lower() for v in table[0]];mapping={}
+ rows=iter(table)
+ first=next(rows,None)
+ if first is None:raise ValueError('文件没有数据记录。')
+ header=[str(v or '').strip().lower() for v in first];mapping={}
  for key,options in ALIASES.items():
   matches=[i for i,h in enumerate(header) if h in options]
   if len(matches)>1:raise ValueError(f'{key}存在多个候选列，请只保留一列。')
   if matches:mapping[key]=matches[0]
  if not all(k in mapping for k in ['province','year','total_mt']):raise ValueError('表头未识别，需要province、year、total_mt。请下载模板后整理。')
  records=[]
- for i,row in enumerate(table[1:],2):
+ for i,row in enumerate(rows,2):
   if not any(v is not None and str(v).strip() for v in row):continue
   records.append({**{key:row[col] if col<len(row) else None for key,col in mapping.items()},'source_sheet':sheet,'source_row':i,'source_column':None})
   if len(records)>MAX_ROWS:raise ValueError('输入超过50,000条，请分批上传。')
  return records
+
+def excel_rows(sheet,preview):
+ limit='表格超过50,000条或100列，请分批整理。'
+ if (sheet.max_row or 0)>MAX_ROWS+1 or (sheet.max_column or 0)>100:raise ValueError(limit)
+ # Streaming writers can omit or understate worksheet dimensions. Check actual rows too.
+ sheet.reset_dimensions()
+ for i,row in enumerate(sheet.values,1):
+  if i>MAX_ROWS+1 or len(row)>100:raise ValueError(limit)
+  if i<=9:preview.append(list(row[:8]))
+  yield row
 
 def read_source(content:bytes,filename:str,unit='mt'):
  if len(content)>MAX_BYTES:raise ValueError('文件超过3MB，请分批上传。')
@@ -67,25 +79,25 @@ def read_source(content:bytes,filename:str,unit='mt'):
  try:
   years=[s for s in workbook.sheetnames if len(s)==4 and s.isdigit()]
   if years and province_name(workbook[years[0]].cell(1,3).value):
-   notes=' '.join(str(v) for row in workbook['NOTE'].values for v in row) if 'NOTE' in workbook else ''
-   if 'Mt' not in notes and '百万吨' not in notes:raise ValueError('年度清单没有找到Mt单位说明，无法确认单位。')
+   notes=workbook['NOTE'].values if 'NOTE' in workbook else ()
+   if not any('Mt' in str(v) or '百万吨' in str(v) for row in notes for v in row):raise ValueError('年度清单没有找到Mt单位说明，无法确认单位。')
    records=[];preview=[]
    for name in sorted(years):
     sheet=workbook[name]
     # Reading the six needed rows once avoids repeated streaming reads.
-    top=list(sheet.iter_rows(min_row=1,max_row=8,max_col=min(sheet.max_column,100),values_only=True))
-    if 'Total apparent CO2 emissions' not in str(top[5][0]):raise ValueError(f'{name}年总量行与模板不符，请核对第6行。')
+    top=list(sheet.iter_rows(min_row=1,max_row=8,max_col=100,values_only=True))
+    if len(top)<6 or 'Total apparent CO2 emissions' not in str(top[5][0]):raise ValueError(f'{name}年总量行与模板不符，请核对第6行。')
     for c in range(2,len(top[0])):
      if top[0][c] is None or not str(top[0][c]).strip():continue
      vals={k:top[r][c] for k,r in zip(PARTS,[1,2,3,4])}
      records.append({'province':top[0][c],'year':name,'total_mt':top[5][c],**vals,'source_sheet':name,'source_row':6,'source_column':openpyxl.utils.get_column_letter(c+1)})
     if not preview:preview=[list(r[:8]) for r in top]
-   if len(records)>MAX_ROWS:raise ValueError('记录超过50,000条。')
+    if len(records)>MAX_ROWS:raise ValueError('记录超过50,000条。')
    return records,'CEADs省级年度清单',preview,'mt'
   sheet=workbook[workbook.sheetnames[0]]
-  if sheet.max_row>MAX_ROWS+1 or sheet.max_column>100:raise ValueError('表格超过50,000条或100列，请分批整理。')
-  table=list(sheet.values)
-  return tabular_rows(table,sheet.title),'统一字段Excel',[list(r[:8]) for r in table[:9]],unit
+  preview=[]
+  records=tabular_rows(excel_rows(sheet,preview),sheet.title)
+  return records,'统一字段Excel',preview,unit
  finally:workbook.close()
 
 def clean_records(raw,unit='mt'):
