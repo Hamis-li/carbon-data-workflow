@@ -5,6 +5,8 @@ from unittest.mock import patch
 import openpyxl
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from pipeline import process_file,clean_records,analyse,province_name,with_growth_threshold,build_exports
+from quality import quality_html
+from research import comparison_rows
 ROOT=Path(__file__).resolve().parents[1]
 class PipelineTests(unittest.TestCase):
  def streaming_excel(self,rows,name='数据',annual=False):
@@ -46,11 +48,53 @@ class PipelineTests(unittest.TestCase):
   self.assertEqual(len(r['analysis']['years']),26)
   self.assertEqual(len([a for a in r['analysis']['features'] if a['focus']]),5)
   self.assertEqual(len(r['analysis']['missing_regions']),4)
+  q=r['quality']
+  self.assertEqual((q['expected'],q['absent'],q['rejected'],q['retention_pct']),(780,0,0,100))
+  self.assertEqual(len(q['jumps']),16)
+  self.assertEqual(q['reasons'],[])
  def test_dirty_records(self):
   r=process_file((ROOT/'data/issues-example.csv').read_bytes(),'issues.csv')
   self.assertEqual(r['summary'],{'input':8,'kept':2,'excluded':6})
   self.assertEqual(r['changes']['derived'],1);self.assertEqual(r['changes']['exact_duplicates'],1);self.assertEqual(r['changes']['conflicts'],2)
   self.assertIsNone(r['analysis']['base'])
+  q=r['quality']
+  self.assertEqual((q['retention_pct'],q['duplicates'],q['conflicts'],q['missing_total']),(25,1,2,2))
+  self.assertEqual(sum(row['条数'] for row in q['reasons']),6)
+  self.assertEqual(q['reasons'][0]['位置示例'],'第7行、第8行')
+  self.assertEqual(q['coverage'][0]['有记录但未保留'],'河北、山西、陕西')
+  package,report=build_exports(r)
+  self.assertEqual(json.loads(report)['quality'],q)
+  with zipfile.ZipFile(io.BytesIO(package)) as archive:
+   self.assertEqual(archive.read('数据质量报告.html'),quality_html(r))
+   self.assertIn('保留率 25.0%',quality_html(r).decode())
+ def test_report_for_no_valid_records_and_untrusted_name(self):
+  sample=b'province,year,total_mt\nunknown,x,-1\n'
+  r=process_file(sample,'<script>bad()</script>.csv')
+  self.assertEqual(r['quality']['expected'],0)
+  self.assertEqual(r['quality']['coverage'],[])
+  html=quality_html(r).decode()
+  self.assertIn('无法计算覆盖范围',html)
+  self.assertIn('&lt;script&gt;',html)
+  self.assertNotIn('<script>',html)
+  with self.assertRaisesRegex(ValueError,'没有读取到数据记录'):
+   process_file(b'province,year,total_mt\n','empty.csv')
+ def test_gaps_and_jumps_never_impute_or_exclude(self):
+  content=b'province,year,total_mt\nBeijing,2017,10\nBeijing,2018,5\nBeijing,2020,30\nTianjin,2017,0\nTianjin,2018,20\nTianjin,2020,-1\n'
+  r=process_file(content,'sample.csv')
+  q=r['quality']
+  self.assertEqual((q['expected'],q['absent'],q['rejected']),(8,2,1))
+  self.assertEqual(q['incomplete_parts'],5)
+  self.assertEqual([row['同比（%）'] for row in q['jumps']],[-50.0])
+  rows=comparison_rows(r['records'],['天津','北京'],2017,2020)
+  self.assertEqual(list(rows[0]),['年份','天津','北京'])
+  self.assertEqual([row['天津'] for row in rows],[0,20,None,None])
+  self.assertEqual([row['北京'] for row in rows],[10,5,None,30])
+ def test_annual_problem_position(self):
+  rows=[['地区',None,'北京'],['煤',None,40],['油',None,30],['气',None,20],['水泥',None,10],['Total apparent CO2 emissions',None,90]]
+  r=process_file(self.streaming_excel(rows,'2022',annual=True),'annual.xlsx')
+  self.assertEqual(r['quality']['reasons'][0]['位置示例'],'C6')
+  self.assertEqual(r['issues'][0]['source_column'],'C')
+  self.assertEqual(r['quality']['rejected'],1)
  def test_unit_zero_and_alias(self):
   records,_,_=clean_records([{'province':'北京市','year':2017,'total_mt':0},{'province':'Beijing','year':2022,'total_mt':1000000}],'tonnes')
   self.assertEqual(records[-1]['total_mt'],1);self.assertIsNone(analyse(records)['features'][0]['growth_pct'])

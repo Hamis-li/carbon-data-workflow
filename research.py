@@ -1,9 +1,46 @@
 """Paired-year attribution and explicit controlled quality experiments."""
 from __future__ import annotations
 import pandas as pd
-from pipeline import PARTS, clean_records, growth_exceeds, percent_change
+from pipeline import PARTS, clean_records, growth_exceeds, percent_change, safe_csv
 
 LABELS=dict(zip(PARTS,['煤','石油','天然气','水泥']))
+
+def comparison_rows(records, regions, start, end):
+    """Include absent years explicitly so neither the line chart nor CSV fills gaps."""
+    values={(r['year'],r['province']):r['total_mt'] for r in records}
+    return [{'年份':year, **{p:values.get((year,p)) for p in regions}} for year in range(start,end+1)]
+
+def render_comparison(records, regions, years, chart):
+    import streamlit as st
+    import plotly.graph_objects as go
+    from charts import style
+    if len(regions)<2 or not st.toggle('多地区趋势对比'):
+        return
+    selected=st.multiselect('对比地区（最多 6 个）',regions,default=regions[:2],max_selections=6)
+    start,end=years[0],years[-1]
+    if start!=end:
+        start,end=st.slider('对比年份范围',start,end,(start,end))
+    if not selected:
+        st.info('请至少选择一个地区。')
+        return
+    rows=comparison_rows(records,selected,start,end)
+    st.caption('单位为百万吨二氧化碳。折线在缺测年份断开，下载表格中对应位置留空。')
+    fig=go.Figure()
+    for region,color in zip(selected,['#925035','#237a74','#4468a0','#b37416','#82568c','#465b36']):
+        fig.add_scatter(name=region,x=[r['年份'] for r in rows],y=[r[region] for r in rows],
+                        line_color=color,mode='lines+markers',connectgaps=False,
+                        hovertemplate='%{x} 年 · %{y:,.2f} 百万吨')
+    if any(r[p] is not None for r in rows for p in selected):
+        fig=style(fig,'地区排放量对比',440)
+        fig.update_layout(legend={'y':-.2},margin={'l':52,'r':12,'t':60,'b':100})
+        fig.update_xaxes(tickformat='d',dtick=1 if end-start<8 else None)
+        fig.update_yaxes(rangemode='tozero')
+        chart(fig,'多地区排放对比')
+    else:
+        st.info('所选年份内没有这些地区的有效记录。')
+    st.dataframe(pd.DataFrame(rows),width='stretch',hide_index=True)
+    st.download_button('下载对比 CSV（百万吨）',safe_csv(rows),f'地区排放对比_{start}-{end}.csv',
+                       'text/csv',on_click='ignore',width='stretch')
 
 def compare(records: list[dict], start: int, end: int) -> dict:
     df=pd.DataFrame(records)

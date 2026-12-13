@@ -4,6 +4,7 @@ import csv,hashlib,io,json,math,time,uuid,zipfile
 from datetime import date,datetime,time as clock_time,timedelta,timezone
 import pandas as pd
 import openpyxl
+from quality import quality_html
 
 MAX_BYTES=3*1024*1024
 MAX_ROWS=50000
@@ -15,6 +16,7 @@ CODE_MAP=dict(zip(PROVINCES,CODES));EN_MAP={a.lower():b for a,b in zip(ENGLISH,P
 EN_MAP.update({'xizang':'西藏','hongkong':'香港','macau':'澳门'})
 PARTS=['coal_mt','oil_mt','gas_mt','cement_mt'];NUMERIC=['total_mt',*PARTS]
 COLUMNS=['province','province_code','year',*NUMERIC,'source_sheet','source_row','source_column']
+ISSUE_COLUMNS=['province','year','source_sheet','source_row','source_column','reason']
 ALIASES={'province':['province','province_cn','省份','省名','地区'],'year':['year','年份','年'],'total_mt':['total_mt','emission_mt','排放总量（百万吨）','排放量（百万吨）','total','排放总量'],'coal_mt':['coal_mt','煤排放量'],'oil_mt':['oil_mt','石油排放量'],'gas_mt':['gas_mt','天然气排放量'],'cement_mt':['cement_mt','水泥排放量']}
 RULES=['CEADs年度清单只读取第2—6行，第8行后的能源收支明细不重复相加。','统一省名、行政代码、整数年份与百万吨二氧化碳单位。','总量为空但四个分项齐全时，用四项之和补齐并记入修改记录；其他缺失不填0。','完全相同的重复记录只保留一条；同省同年数值冲突则整组隔离。','不能识别的省名、无效年份、负排放、分项不平衡记录单独列出原因。','没有前一年或五年前的正值时，不计算相应增长率；地图缺测保持为空。']
 
@@ -100,16 +102,17 @@ def read_source(content:bytes,filename:str,unit='mt'):
   return records,'统一字段Excel',preview,unit
  finally:workbook.close()
 
-def clean_records(raw,unit='mt'):
+def clean_records(raw,unit='mt',*,scope=None):
  if unit not in ['mt','tonnes']:raise ValueError('请选择有效排放单位。')
  units_per_mt=1_000_000 if unit=='tonnes' else 1
  groups={};issues=[];changes={'renamed':0,'derived':0,'converted':0,'exact_duplicates':0,'conflicts':0}
- def issue(r,reason):issues.append({'province':str(r.get('province') or ''),'year':str(r.get('year') or ''),'source_sheet':r.get('source_sheet',''),'source_row':r.get('source_row'),'reason':reason})
+ def issue(r,reason):issues.append({'province':str(r.get('province') or ''),'year':str(r.get('year') or ''),'source_sheet':r.get('source_sheet',''),'source_row':r.get('source_row'),'source_column':r.get('source_column'),'reason':reason})
  for r in raw:
   province=province_name(r.get('province'))
   if not province:issue(r,'省名无法对应34个省级地区');continue
   year=number(r.get('year'))
   if year is None or not math.isfinite(year) or year!=int(year) or not 1900<=year<=2100:issue(r,'年份不是1900—2100之间的整数');continue
+  if scope is not None:scope.add((province,int(year)))
   vals={k:number(r.get(k)) for k in NUMERIC}
   if any(v is not None and (not math.isfinite(v) or v<0) for v in vals.values()):issue(r,'排放量含无效数字或负数');continue
   complete=all(vals[k] is not None for k in PARTS)
@@ -188,10 +191,51 @@ def analyse(records):
  analysis={'years':years,'provinces':provinces,'annual':annual,'features':features,'latest':latest,'base':base,'threshold':threshold,'missing_regions':[p for p in PROVINCES if p not in recent]}
  return with_growth_threshold(analysis,10)
 
+def diagnose(raw,scope,records,issues,changes):
+ """Use valid input keys, including quarantined ones, to avoid overstating coverage."""
+ reasons={}
+ for item in issues:
+  key=(item['reason'],item['source_sheet'])
+  group=reasons.setdefault(key,{'原因':key[0],'原表':key[1],'条数':0,'位置示例':[]})
+  group['条数']+=1
+  if len(group['位置示例'])<5:
+   column=item['source_column']
+   group['位置示例'].append(f"{column}{item['source_row']}" if column else f"第{item['source_row']}行")
+ for group in reasons.values():group['位置示例']='、'.join(group['位置示例'])
+ lookup={(r['province'],r['year']):r for r in records}
+ regions=sorted({p for p,y in scope},key=CODE_MAP.get)
+ years=[y for p,y in scope]
+ coverage=[]
+ if years:
+  for year in range(min(years),max(years)+1):
+   missing=[p for p in regions if (p,year) not in scope]
+   rejected=[p for p in regions if (p,year) in scope and (p,year) not in lookup]
+   coverage.append({'年份':year,'保留地区数':len(regions)-len(missing)-len(rejected),
+                    '未提供':'、'.join(missing) or '—','有记录但未保留':'、'.join(rejected) or '—'})
+ jumps=[]
+ for row in records:
+  previous=lookup.get((row['province'],row['year']-1))
+  if not previous:continue
+  growth=percent_change(row['total_mt'],previous['total_mt'])
+  if growth is None or abs(growth)<50-1e-12:continue
+  jumps.append({'地区':row['province'],'年份':row['year'],'上年总量':previous['total_mt'],'当年总量':row['total_mt'],
+                '同比（%）':round(growth,2),'原表':row['source_sheet'],'位置':f"{row['source_column'] or ''}{row['source_row']}"})
+ expected=len(regions)*len(coverage)
+ return {'retention_pct':100*len(records)/len(raw),'missing_total':sum(number(r.get('total_mt')) is None for r in raw),
+         'incomplete_parts':sum(any(r[k] is None for k in PARTS) for r in records),
+         'duplicates':changes['exact_duplicates'],'conflicts':changes['conflicts'],
+         'regions':regions,'expected':expected,'absent':expected-len(scope),'rejected':len(scope)-len(records),
+         'coverage':coverage,'reasons':sorted(reasons.values(),key=lambda r:-r['条数']),'jumps':jumps}
+
 def process_file(content:bytes,filename:str,unit='mt'):
- start=time.perf_counter();raw,kind,preview,actual_unit=read_source(content,filename,unit);read_end=time.perf_counter();records,issues,changes=clean_records(raw,actual_unit);clean_end=time.perf_counter();analysis=analyse(records);end=time.perf_counter()
+ start=time.perf_counter();raw,kind,preview,actual_unit=read_source(content,filename,unit);read_end=time.perf_counter()
  if not raw:raise ValueError('没有读取到数据记录。')
- return {'file':{'name':filename,'bytes':len(content),'sha256':hashlib.sha256(content).hexdigest(),'format':kind,'input_unit':actual_unit,'unit':'百万吨二氧化碳'},'raw_preview':preview,'raw_records':raw[:30],'records':records,'issues':issues,'changes':changes,'summary':{'input':len(raw),'kept':len(records),'excluded':len(issues)},'analysis':analysis,'rules':RULES,'run':{'id':str(uuid.uuid4()),'at':datetime.now(timezone.utc).isoformat(),'ms':(end-start)*1000,'runtime':'Python服务器计算','persistent':False},'stages':[{'title':'收集与读取','ms':(read_end-start)*1000,'detail':f'读取{kind}，提取{len(raw)}条原始记录。'},{'title':'清洗并统一格式','ms':(clean_end-read_end)*1000,'detail':f'保留{len(records)}条，单独列出{len(issues)}条原因；统一省名、年份和单位。'},{'title':'统计计算','ms':(end-clean_end)*1000,'detail':'完成年度汇总、末年排名、增长与条件筛选。'}]}
+ scope=set()
+ records,issues,changes=clean_records(raw,actual_unit,scope=scope)
+ clean_end=time.perf_counter()
+ quality=diagnose(raw,scope,records,issues,changes)
+ analysis=analyse(records);end=time.perf_counter()
+ return {'file':{'name':filename,'bytes':len(content),'sha256':hashlib.sha256(content).hexdigest(),'format':kind,'input_unit':actual_unit,'unit':'百万吨二氧化碳'},'raw_preview':preview,'raw_records':raw[:30],'records':records,'issues':issues,'changes':changes,'summary':{'input':len(raw),'kept':len(records),'excluded':len(issues)},'quality':quality,'analysis':analysis,'rules':RULES,'run':{'id':str(uuid.uuid4()),'at':datetime.now(timezone.utc).isoformat(),'ms':(end-start)*1000,'runtime':'Python服务器计算','persistent':False},'stages':[{'title':'收集与读取','ms':(read_end-start)*1000,'detail':f'读取{kind}，提取{len(raw)}条原始记录。'},{'title':'清洗并统一格式','ms':(clean_end-read_end)*1000,'detail':f'保留{len(records)}条，单独列出{len(issues)}条原因；统一省名、年份和单位。'},{'title':'统计计算','ms':(end-clean_end)*1000,'detail':'完成质量诊断、年度汇总、末年排名、增长与条件筛选。'}]}
 
 def safe_csv(rows,columns=None):
  df=pd.DataFrame(rows,columns=columns) if not rows else pd.DataFrame(rows)
@@ -216,7 +260,8 @@ def build_exports(result):
  sources=f"输入文件：{info['name']}\n文件SHA-256：{info['sha256']}\n地图：所提供的标准地图矢量数据包，标注审图号GS(2020)4619号。"
  with zipfile.ZipFile(package,'w',zipfile.ZIP_DEFLATED) as archive:
   archive.writestr('统一格式数据.csv',safe_csv(result['records'],COLUMNS))
-  archive.writestr('问题清单.csv',safe_csv(result['issues'],['province','year','source_sheet','source_row','reason']))
+  archive.writestr('问题清单.csv',safe_csv(result['issues'],ISSUE_COLUMNS))
+  archive.writestr('数据质量报告.html',quality_html(result))
   archive.writestr('末年统计.csv',safe_csv(result['analysis']['features'],[*COLUMNS,'growth_pct','yoy_pct','focus']))
   archive.writestr('完整处理记录.json',report)
   archive.writestr('数据来源与规则.txt',sources+'\n\n'+'\n'.join(result['rules']))
