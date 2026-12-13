@@ -79,9 +79,38 @@ def test_previous_session_after_upgrade():
  next(b for b in at.button if b.label=='一键体验示例').click().run()
  assert not at.exception and at.session_state['result']['quality']['expected']==780
 
+def test_research_book_tracks_selection_and_defers_work():
+ import io
+ import openpyxl
+ at=AppTest.from_file(str(ROOT/'app.py'),default_timeout=30).run()
+ next(b for b in at.button if b.label=='一键体验示例').click().run()
+ at.sidebar.radio[0].set_value('04  结果展示').run()
+ def capture(control):
+  with patch.object(st,'download_button',wraps=st.download_button) as buttons:
+   with patch('openpyxl.Workbook.save') as save:
+    control.run()
+    assert not at.exception,[e.message for e in at.exception]
+    save.assert_not_called()
+  button=next(b for b in at.download_button if b.label=='下载所选地区分析工作簿')
+  assert button.proto.ignore_rerun and button.proto.deferred_file_id
+  return next(c.args[1] for c in buttons.call_args_list if c.args[0]==button.label)
+ original=capture(at.toggle[0].set_value(True))
+ at.multiselect[0].set_value(['河北','天津','四川']).run()
+ changed=capture(at.slider[0].set_range(2019,2022))
+ for download,expected,years in [(changed,('年份','河北','天津','四川'),[2019,2020,2021,2022]),
+                                 (original,('年份','北京','天津'),list(range(1997,2023)))]:
+  book=openpyxl.load_workbook(io.BytesIO(download()))
+  rows=list(book['逐年数据'].values)
+  assert rows[0]==expected and [r[0] for r in rows[1:]]==years
+ at.slider[0].set_range(2020,2020).run()
+ assert not at.exception and any('两个不同的年份' in m.value for m in at.info)
+ at.multiselect[0].set_value([]).run()
+ assert not at.exception and not any('所选地区' in b.label for b in at.download_button)
+
 if __name__=='__main__':
  test_demo_navigation()
  test_chart_exports_on_demand()
  test_upload_quality_and_comparison()
  test_previous_session_after_upgrade()
- print('Navigation, deferred charts, upload diagnostics and comparison passed')
+ test_research_book_tracks_selection_and_defers_work()
+ print('Navigation, deferred charts and research workbooks, diagnostics and comparison passed')
