@@ -1,7 +1,7 @@
 """Paired-year attribution and explicit controlled quality experiments."""
 from __future__ import annotations
 import pandas as pd
-from pipeline import PARTS, clean_records
+from pipeline import PARTS, clean_records, growth_exceeds, percent_change
 
 LABELS=dict(zip(PARTS,['煤','石油','天然气','水泥']))
 
@@ -15,8 +15,8 @@ def compare(records: list[dict], start: int, end: int) -> dict:
     rows=[]
     for name in names:
         a,b=left.loc[name],right.loc[name]
-        delta=float(b.total_mt-a.total_mt)
-        rows.append({'省份':name,'起年总量':float(a.total_mt),'末年总量':float(b.total_mt),'增加量':delta,'累计增长率':float((b.total_mt/a.total_mt-1)*100) if a.total_mt>0 else None})
+        previous,current=float(a.total_mt),float(b.total_mt)
+        rows.append({'省份':name,'起年总量':previous,'末年总量':current,'增加量':current-previous,'累计增长率':percent_change(current,previous)})
     rows.sort(key=lambda r:-r['增加量'])
     positive=sum(max(0,r['增加量']) for r in rows)
     negative=sum(min(0,r['增加量']) for r in rows)
@@ -26,7 +26,7 @@ def compare(records: list[dict], start: int, end: int) -> dict:
         complete=left.loc[names,key].notna().all() and right.loc[names,key].notna().all()
         sources.append({'来源':label,'增加量':float(right.loc[names,key].sum()-left.loc[names,key].sum()) if complete else None})
     q=float(right.loc[names,'total_mt'].quantile(.75))
-    focus=[r['省份'] for r in rows if r['末年总量']>=q and r['累计增长率'] is not None and r['累计增长率']>10]
+    focus=[r['省份'] for r in rows if r['末年总量']>=q and growth_exceeds(r['累计增长率'],10)]
     return {'regions':rows,'sources':sources,'coverage':len(names),'excluded':sorted(set(left.index)^set(right.index)), 'positive':positive,'negative':negative,'net':positive+negative,'threshold':q,'focus':focus,'start':start,'end':end}
 
 def sensitivity(records: list[dict], end: int) -> list[dict]:
@@ -35,7 +35,7 @@ def sensitivity(records: list[dict], end: int) -> list[dict]:
         if end-window not in years:continue
         result=compare(records,end-window,end)
         for threshold in [5,10,15,20]:
-            names=sorted(r['省份'] for r in result['regions'] if r['末年总量']>=result['threshold'] and r['累计增长率'] is not None and r['累计增长率']>threshold)
+            names=sorted(r['省份'] for r in result['regions'] if r['末年总量']>=result['threshold'] and growth_exceeds(r['累计增长率'],threshold))
             out.append({'窗口年数':window,'增长阈值':threshold,'地区数量':len(names),'名单':'、'.join(names) or '无'})
     return out
 

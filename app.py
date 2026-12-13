@@ -1,9 +1,9 @@
 from __future__ import annotations
-import base64,io,json,zipfile
+import base64
 from pathlib import Path
 import pandas as pd
 import streamlit as st
-from pipeline import process_file,safe_csv,json_safe,COLUMNS,RULES
+from pipeline import process_file,safe_csv,build_exports,with_growth_threshold,COLUMNS
 from charts import trend,ranking,province_map,heatmap,scatter
 
 ROOT=Path(__file__).resolve().parent
@@ -127,8 +127,11 @@ else:
   y,p,g=st.columns(3)
   year=y.selectbox('地图和排名年份',a['years'],index=len(a['years'])-1)
   province=p.selectbox('趋势图查看',['全部',*a['provinces']])
-  growth=g.selectbox('五年累计增长超过（%）',[5,10,15,20],index=1)
-  selected=df[df.year==year];features=pd.DataFrame(a['features']);features['focus']=(features.total_mt>=a['threshold'])&(features.growth_pct>growth)
+  options=[5,10,15,20]
+  growth=g.selectbox('五年累计增长超过（%）',options,index=options.index(a['growth_threshold_pct']))
+  if growth!=a['growth_threshold_pct']:
+   a=result['analysis']=with_growth_threshold(a,growth)
+  selected=df[df.year==year];features=pd.DataFrame(a['features'])
   focus=features[features.focus]
   for c,label,value in zip(st.columns(4),[f'{year}年已知地区合计','该年有值地区','年份范围','末年符合条件'],[f'{selected.total_mt.sum():,.2f}百万吨',f'{len(selected)}/34',f'{a["years"][0]}—{a["latest"]}',f'{len(focus)}个' if a['base'] else '缺少五年对比']):c.metric(label,value)
   if any(not r['complete'] for r in a['annual']):st.warning('各年地区覆盖不一致。合计只表示各年已知地区相加，不能把变化全部解释为排放变化。')
@@ -139,7 +142,7 @@ else:
   st.subheader('05 排放较多且增长较快的地区')
   if a['base']:
    st.caption(f'固定比较末年{a["latest"]}与{a["base"]}年；规模下限为末年75%分位数{a["threshold"]:.2f}百万吨，五年增长严格大于{growth}%。这只是历史筛选，不是预测或超标判断。')
-   chart(scatter(a,growth),'05_规模与增长');table(focus.to_dict('records'),['province','year','total_mt','growth_pct','yoy_pct'])
+   chart(scatter(a),'05_规模与增长');table(focus.to_dict('records'),['province','year','total_mt','growth_pct','yoy_pct'])
   else:st.info('没有距末年整五年的数据，不强行计算五年变化。其余四类图表可以正常使用。')
   st.download_button('下载末年统计结果CSV',safe_csv(features.to_dict('records'),['province','year','total_mt','growth_pct','yoy_pct','focus']),'末年统计.csv')
   from research import render
@@ -160,12 +163,12 @@ else:
    st.code('docker compose up --build\n# 浏览器打开 http://localhost:8501',language='bash')
    st.caption('当前未向镜像仓库发布镜像。Docker不会自动增加算力，也不能代替大数据计算。')
   st.subheader('保存本次成果')
-  package=io.BytesIO()
-  with zipfile.ZipFile(package,'w',zipfile.ZIP_DEFLATED) as archive:
-   archive.writestr('统一格式数据.csv',safe_csv(records,COLUMNS));archive.writestr('问题清单.csv',safe_csv(result['issues'],['province','year','source_sheet','source_row','reason']));archive.writestr('末年统计.csv',safe_csv(a['features']));archive.writestr('完整处理记录.json',json.dumps(json_safe(result),ensure_ascii=False,indent=2));archive.writestr('数据来源与规则.txt','输入文件：'+result['file']['name']+'\n文件SHA-256：'+result['file']['sha256']+'\n地图：所提供的标准地图矢量数据包，标注审图号GS(2020)4619号。\n\n'+'\n'.join(RULES))
+  if a['base']:
+   st.caption(f'末年统计沿用结果展示的筛选条件：五年累计增长超过{a["growth_threshold_pct"]}%，末年排放量不低于第75百分位数。')
+  package,report=build_exports(result)
   c1,c2=st.columns(2)
-  c1.download_button('下载本次成果包ZIP',package.getvalue(),'数据处理成果.zip','application/zip',type='primary',width='stretch')
-  c2.download_button('下载完整处理记录JSON',json.dumps(json_safe(result),ensure_ascii=False,indent=2).encode('utf-8'),'处理记录.json','application/json',width='stretch')
+  c1.download_button('下载本次成果包ZIP',package,'数据处理成果.zip','application/zip',type='primary',width='stretch')
+  c2.download_button('下载完整处理记录JSON',report,'处理记录.json','application/json',width='stretch')
   st.caption('文件≤3MB，输入≤50,000条，Excel解压后≤32MB。仅支持指定省级碳排放结构。上传文件保留在当前会话内存中，不写入长期存储。')
  st.divider()
  if stage<4:st.button('下一步：'+STEPS[stage+1][4:],on_click=change_stage,args=(STEPS[stage+1],),type='primary')

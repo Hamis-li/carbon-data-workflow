@@ -27,10 +27,14 @@ def heatmap(records,analysis):
  df=pd.DataFrame(records);order=[r['province'] for r in analysis['features']];order+= [p for p in analysis['provinces'] if p not in order];p=df.pivot(index='province',columns='year',values='total_mt').reindex(index=order,columns=analysis['years']);z=[[float(v) if pd.notna(v) else None for v in row] for row in p.values]
  fig=go.Figure(go.Heatmap(x=p.columns.tolist(),y=p.index.tolist(),z=z,colorscale=SCALE,zmin=0,hoverongaps=False,colorbar={'title':'百万吨','thickness':13},hovertemplate='%{y} %{x}年<br>%{z:,.2f} 百万吨<extra></extra>'));fig=style(fig,'各省各年的排放量',max(440,150+len(order)*22));fig.update_yaxes(autorange='reversed',showgrid=False);fig.update_xaxes(title='年份',tickformat='d');return fig
 
-def scatter(analysis,growth=10):
+def scatter(analysis,growth=None):
+ if growth is not None:
+  from pipeline import with_growth_threshold
+  analysis=with_growth_threshold(analysis,growth)
+ growth=analysis['growth_threshold_pct']
  fig=go.Figure();features=[r for r in analysis['features'] if r['growth_pct'] is not None]
  for focus in [False,True]:
-  rows=[r for r in features if (r['total_mt']>=analysis['threshold'] and r['growth_pct']>growth)==focus]
+  rows=[r for r in features if r['focus']==focus]
   fig.add_trace(go.Scatter(x=[r['total_mt'] for r in rows],y=[r['growth_pct'] for r in rows],text=[r['province'] for r in rows],mode='markers',name='符合条件' if focus else '其他地区',marker={'size':11 if focus else 8,'symbol':'diamond' if focus else 'circle','color':'#703c2a' if focus else '#d5a47e'},hovertemplate='%{text}<br>%{x:,.2f} 百万吨<br>五年变化 %{y:.2f}%<extra></extra>'))
  fig.add_vline(x=analysis['threshold'],line_dash='dash',line_color='#b9a48e',line_width=1);fig.add_hline(y=growth,line_dash='dash',line_color='#b9a48e',line_width=1)
  fig=style(fig,f'{analysis["base"]}—{analysis["latest"]}年变化与末年排放量',440);fig.update_xaxes(title=f'{analysis["latest"]}年排放量 / 百万吨');fig.update_yaxes(title='五年累计变化 / %');return fig
