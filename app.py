@@ -5,12 +5,19 @@ import pandas as pd
 import streamlit as st
 from pipeline import process_file,safe_csv,build_exports,with_growth_threshold,COLUMNS,ISSUE_COLUMNS
 from quality import quality_html,quality_sections
-from charts import trend,ranking,province_map,heatmap,scatter
 
 ROOT=Path(__file__).resolve().parent
 st.set_page_config(page_title='碳数工坊 · 数据处理演示',page_icon='▥',layout='wide')
 st.markdown('''<style>
 .block-container{padding-top:2.5rem;max-width:1320px}h1,h2,h3{font-family:"Noto Serif SC","SimSun",serif!important;font-weight:500!important}h1{font-size:2.1rem!important}h2{font-size:1.55rem!important}h3{font-size:1.2rem!important}[data-testid="stSidebar"]{background:#eee5d8;border-right:1px solid #ded0bf}[data-testid="stMetric"]{padding:16px 18px;border-block:1px solid #dfd0bf}[data-testid="stMetricLabel"]{color:#8b7561}[data-testid="stMetricValue"]{font-family:Georgia,serif;color:#74462e}[data-testid="stFileUploader"]{border:1px dashed #cba581;border-radius:8px;padding:18px;background:#fffaf2}div.stButton>button,div.stDownloadButton>button{border-radius:4px}div.stButton>button[kind="primary"]{background:#a96642}.eyebrow{font-size:11px;letter-spacing:2px;color:#a07b5c;margin-bottom:12px}.muted{color:#8b7868;font-size:13px}.hero-box{background:#eee1cd;padding:24px 26px;border-radius:6px;min-height:236px}.source{font-size:11px;color:#9a8574;border-top:1px solid #e3d5c5;padding-top:18px;margin-top:28px}code{color:#956340!important}hr{border-color:#e1d3c3!important}
+.block-container{padding-top:4.25rem}
+@media(max-width:640px){
+ .block-container{padding-inline:1rem}
+ .hero-box{min-height:0;padding:14px 18px}
+ .hero-box p,.hero-box h2{margin:0}
+ [data-testid="stFileUploader"]{padding:10px}
+ h1{font-size:1.65rem!important}
+}
 </style>''',unsafe_allow_html=True)
 STEPS=['01  上传数据','02  清洗检查','03  整理表达','04  结果展示','05  云端与 Docker']
 LABELS={'province':'省份','province_code':'省级代码','year':'年份','total_mt':'排放总量（百万吨）','coal_mt':'煤','oil_mt':'石油','gas_mt':'天然气','cement_mt':'水泥','source_sheet':'原工作表','source_row':'原行号','source_column':'原列号','reason':'处理原因','growth_pct':'五年变化（%）','yoy_pct':'同比变化（%）','focus':'符合条件'}
@@ -21,18 +28,37 @@ def sample_bytes():
  path=ROOT/'data/sample.xlsx'
  return path.read_bytes() if path.exists() else base64.b64decode((ROOT/'data/sample.xlsx.b64').read_text(encoding='ascii'))
 
+def pause_result():
+ # Prevent a different file or unit from being paired with the last run's downloads.
+ previous=st.session_state.result
+ if previous is not None and 'quality' in previous:
+  st.session_state.paused_result=previous
+ st.session_state.result=None
+ st.session_state.last_error=None
+
+def resume_result():
+ if st.session_state.get('paused_result') is not None:
+  st.session_state.result=st.session_state.pop('paused_result')
+  st.session_state.last_error=None
+  st.session_state.stage=STEPS[1]
+
 def run(content,name,unit='mt'):
+ pause_result()
  try:
   with st.spinner('服务器正在读取、检查并计算，请稍候…'):
    st.session_state.result=process_file(content,name,unit)
-  st.session_state.last_error=None;st.session_state.stage=STEPS[1]
+  st.session_state.pop('paused_result',None)
+  st.session_state.stage=STEPS[1]
  except Exception as exc:st.session_state.last_error=str(exc)
 
 def load_sample():run(sample_bytes(),'中国省级表观碳排放清单（1997-2022）.xlsx')
 def load_dirty():run((ROOT/'data/issues-example.csv').read_bytes(),'带问题的演示数据.csv')
 def upload():
  f=st.session_state.get('upload_file')
- if f is None:st.session_state.last_error='请先选择文件。';return
+ if f is None:
+  pause_result()
+  st.session_state.last_error='请先选择文件。'
+  return
  run(f.getvalue(),f.name,'tonnes' if st.session_state.get('input_unit')=='吨二氧化碳' else 'mt')
 
 def change_stage(value):st.session_state.stage=value
@@ -69,32 +95,47 @@ stage=STEPS.index(choice)
 st.markdown(f'<div class="eyebrow">PROCESS {stage+1:02d} / 05</div>',unsafe_allow_html=True)
 st.title(['从一份表格开始','先看数据，哪里需要处理','把数据整理成统一的样子','让结果更容易看懂','这次怎样算，以后怎样扩展'][stage])
 st.caption(['上传Excel或CSV，服务器完成检查、整理与计算，再生成可下载的结果。','每条合并或隔离记录都能查看原因，不悄悄改掉问题值。','一行代表一个省份的一年，名称、年份和单位统一。','图表来自本次处理后的数据，暖色越深表示排放量越大。','当前功能与后续扩展分开说明，不把Docker当作分布式计算。'][stage])
-if st.session_state.last_error:st.error(st.session_state.last_error)
+if st.session_state.last_error:
+ st.error('这次处理未完成。请核对输入文件后重试。')
+ st.text(st.session_state.last_error)
 result=st.session_state.result
 if result is not None and 'quality' not in result:
  # A session may outlive a release. The original file is required for a new diagnosis.
  st.warning('当前结果来自旧版处理流程。请返回上传数据页重新处理文件，或重新运行示例以生成质量报告。')
  result=None
 
+if result is None and st.session_state.get('paused_result') is not None:
+ previous=st.session_state.paused_result
+ st.info('上次结果已暂停，处理成功后将被替换。若要继续查看旧数据，请先核对文件名。')
+ st.text(f'上次成功处理  {previous["file"]["name"]} · 保留 {previous["summary"]["kept"]} 条')
+ st.button('恢复上次成功结果',on_click=resume_result)
+elif stage>0 and result:
+ st.text(f'当前文件  {result["file"]["name"]}')
+
 if stage==0:
- left,right=st.columns([1.15,1],gap='large')
- with left:
+ example,upload_area=st.columns([1,1.15],gap='large')
+ with upload_area:
   st.subheader('把数据带进来')
-  st.file_uploader('选择Excel或CSV',type=['xlsx','csv'],key='upload_file',help='最大3MB。支持原CEADs年度清单，或下载模板中的统一字段。')
-  st.selectbox('统一格式文件中的排放单位',['百万吨二氧化碳','吨二氧化碳'],key='input_unit',help='原CEADs年度清单自动读取NOTE页的Mt说明，不使用此选择。')
+  st.file_uploader('选择Excel或CSV',type=['xlsx','csv'],key='upload_file',on_change=pause_result,
+                   help='最大3MB。支持原CEADs年度清单，或下载模板中的统一字段。')
+  st.selectbox('统一格式文件中的排放单位',['百万吨二氧化碳','吨二氧化碳'],key='input_unit',on_change=pause_result,
+               help='原CEADs年度清单自动读取NOTE页的Mt说明，不使用此选择。')
   st.button('开始处理上传数据',type='primary',on_click=upload,width='stretch')
- with right:
+ with example:
   st.markdown('<div class="hero-box"><div class="eyebrow">先试一份真实数据</div><h2>1997—2022<br/>中国省级碳排放清单</h2><p>30个省级地区，26个年份，780条省年记录。示例与自己上传的文件使用同一套处理代码。</p></div>',unsafe_allow_html=True)
   st.button('一键体验示例',on_click=load_sample,type='primary',width='stretch')
   st.button('试试带问题的数据',on_click=load_dirty,width='stretch')
-  st.download_button('下载原始示例Excel',sample_bytes(),'中国省级表观碳排放清单（1997-2022）.xlsx')
+  st.download_button('下载原始示例Excel',sample_bytes,'中国省级表观碳排放清单（1997-2022）.xlsx',on_click='ignore')
  st.divider()
  cols=st.columns(3)
  for c,title,text in zip(cols,['支持什么数据','处理后得到什么','文件怎样使用'],['支持.xlsx和UTF-8 CSV。统一表需要province、year、total_mt三个字段；四个分项可选。不支持任意结构的Excel。','整理后的CSV、问题清单、统计表、完整处理记录、五类图表与可离线查看的交互图。','文件上传到运行本程序的服务器计算，不写入长期文件存储。会话结束后请自行保存下载结果。']):
   with c:st.markdown('**'+title+'**');st.caption(text)
- if result:st.success(f'已有处理结果：保留{result["summary"]["kept"]}条记录。可在侧栏继续查看。')
+ if result:
+  st.text('当前文件  '+result['file']['name'])
+  st.success(f'已有处理结果：保留{result["summary"]["kept"]}条记录。可在侧栏继续查看。')
 elif not result:
  st.info('还没有处理结果。先上传文件，或点击下方按钮体验示例。')
+ st.button('返回上传数据',on_click=change_stage,args=(STEPS[0],))
  st.button('一键体验示例',on_click=load_sample,type='primary')
 else:
  records=result['records'];a=result['analysis'];df=pd.DataFrame(records,columns=COLUMNS)
@@ -115,7 +156,10 @@ else:
    for rule in result['rules']:st.markdown('- '+rule)
   with r:
    st.subheader('实际修改计数')
-   for k,title in [('renamed','统一省名'),('derived','用四项补齐总量'),('converted','换算单位'),('exact_duplicates','合并完全重复'),('conflicts','隔离冲突记录')]:st.write(f'{title}：**{result["changes"][k]}条**')
+   for k,title in [('renamed','统一省名'),('derived','用四项补齐总量'),('converted','换算单位'),
+                   ('exact_duplicates','合并完全重复'),('derived_duplicates','合并派生舍入差'),
+                   ('conflicts','隔离冲突记录')]:
+    st.write(f'{title}：**{result["changes"].get(k,0)}条**')
    st.caption('同一条可能同时改省名和单位，不能把所有修改计数相加。')
   st.subheader('原始表的样子')
   preview=pd.DataFrame([[str(v) if v is not None else '' for v in row] for row in result['raw_preview']]);st.dataframe(preview,width='stretch',hide_index=True)
@@ -138,6 +182,7 @@ else:
    st.subheader('保留来源信息');st.write('文件：'+result['file']['name']);st.write('格式：'+result['file']['format']);st.write('输出单位：'+result['file']['unit']);st.caption('SHA-256文件摘要，仅用于识别文件是否相同。');st.code(result['file']['sha256'],language=None)
  elif stage==3:
   if not records:st.warning('没有通过检查的记录，请返回问题清单。');st.stop()
+  from charts import trend,ranking,province_map,heatmap,scatter
   y,p,g=st.columns(3)
   year=y.selectbox('地图和排名年份',a['years'],index=len(a['years'])-1)
   province=p.selectbox('趋势图查看',['全部',*a['provinces']])

@@ -111,6 +111,50 @@ def test_previous_session_after_upgrade():
  next(b for b in at.button if b.label=='一键体验示例').click().run()
  assert not at.exception and at.session_state['result']['quality']['expected']==780
 
+def test_changed_or_failed_input_never_exposes_previous_exports():
+ at=AppTest.from_file(str(ROOT/'app.py'),default_timeout=30).run()
+ def click(label):
+  next(b for b in at.button if b.label==label).click().run()
+  assert not at.exception,[e.message for e in at.exception]
+ def assert_paused():
+  assert at.session_state['result'] is None
+  assert at.session_state['paused_result']['run']['id']==prior_id
+  assert not any(any(label in b.label for label in ('质量报告','成果包','处理记录','工作簿','清洗结果'))
+                 for b in at.download_button)
+  assert any('上次成功处理' in e.value for e in at.text)
+ click('一键体验示例')
+ prior_id=at.session_state['result']['run']['id']
+ at.sidebar.radio[0].set_value('01  上传数据').run()
+ at.file_uploader[0].upload('invalid.csv',b'unknown,other\n1,2\n','text/csv').run()
+ assert_paused()
+ click('开始处理上传数据')
+ assert at.error and any('表头' in t.value for t in at.text)
+ for stage in ['02  清洗检查','04  结果展示','05  云端与 Docker']:
+  at.sidebar.radio[0].set_value(stage).run()
+  assert_paused()
+ click('恢复上次成功结果')
+ assert not at.error and at.session_state['result']['run']['id']==prior_id
+ assert any('质量报告' in b.label for b in at.download_button)
+ at.sidebar.radio[0].set_value('01  上传数据').run()
+ at.selectbox[0].set_value('吨二氧化碳').run()
+ assert_paused()
+ at.file_uploader[0].upload('ok.csv',b'province,year,total_mt\nBeijing,2022,3000000\n','text/csv').run()
+ click('开始处理上传数据')
+ assert 'paused_result' not in at.session_state
+ assert at.session_state['result']['records'][0]['total_mt']==3
+ assert any('ok.csv' in e.value for e in at.text)
+
+def test_misaligned_csv_rows_are_explained_in_the_report():
+ at=AppTest.from_file(str(ROOT/'app.py'), default_timeout=30).run()
+ csv=b'province,year,total_mt\nBeijing,2020,"1,230"\nBeijing,2021,1,234.5\n'
+ at.file_uploader[0].upload('comma.csv', csv, 'text/csv').run()
+ next(b for b in at.button if b.label=='开始处理上传数据').click().run()
+ assert not at.exception,[e.message for e in at.exception]
+ result=at.session_state['result']
+ assert [row['total_mt'] for row in result['records']]==[1230]
+ assert result['quality']['malformed_csv']==1 and not result['quality']['jumps']
+ assert any('千分位' in msg.value for msg in at.markdown)
+
 def test_research_book_tracks_selection_and_defers_work():
  import io
  import openpyxl
@@ -146,4 +190,6 @@ if __name__=='__main__':
  test_previous_session_after_upgrade()
  test_research_book_tracks_selection_and_defers_work()
  test_full_period_downloads_are_deferred_and_consistent()
+ test_changed_or_failed_input_never_exposes_previous_exports()
+ test_misaligned_csv_rows_are_explained_in_the_report()
  print('Navigation, deferred charts and research workbooks, diagnostics and comparison passed')
