@@ -8,7 +8,7 @@ from openpyxl.chart.series import DataPoint
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-from attribution import ABS_SHARE, NET_SHARE
+from attribution import ABS_SHARE, NET_SHARE, compare, comparison_rows, describe
 
 COLORS = ['925035', '237A74', '4468A0', 'B37416', '82568C', '465B36']
 UNIT = '百万吨二氧化碳'
@@ -62,6 +62,17 @@ def _plot(target, source, chart, title, column, last, anchor):
             point.graphicalProperties.solidFill = COLORS[0 if source.cell(idx + 2, column).value >= 0 else 1]
             chart.series[0].data_points.append(point)
     target.add_chart(chart, anchor)
+
+
+def full_period_book(records, file_hash):
+    """Reproduce the entire observed period regardless of the comparison controls."""
+    regions = list(dict.fromkeys(row['province'] for row in records))
+    years = {row['year'] for row in records}
+    if not years:
+        raise ValueError('没有可导出的有效数据。')
+    start, end = min(years), max(years)
+    annual = comparison_rows(records, regions, start, end)
+    return research_book(annual, describe(annual, regions), compare(records, start, end, regions), file_hash)
 
 
 def research_book(annual, stats, result, file_hash):

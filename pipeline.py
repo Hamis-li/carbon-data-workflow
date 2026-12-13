@@ -252,9 +252,13 @@ def json_safe(value):
  if isinstance(value,float) and not math.isfinite(value):return None
  return value
 
+def processing_report(result):
+ """Export the current settings without building CSV files and a ZIP archive."""
+ return json.dumps(json_safe(result),ensure_ascii=False,indent=2,allow_nan=False).encode('utf-8')
+
 def build_exports(result):
  """Use the same filtered analysis and JSON bytes for both downloads."""
- report=json.dumps(json_safe(result),ensure_ascii=False,indent=2,allow_nan=False).encode('utf-8')
+ report=processing_report(result)
  package=io.BytesIO()
  info=result['file']
  sources=f"输入文件：{info['name']}\n文件SHA-256：{info['sha256']}\n地图：所提供的标准地图矢量数据包，标注审图号GS(2020)4619号。"

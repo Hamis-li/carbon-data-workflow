@@ -182,10 +182,30 @@ else:
   st.caption('成果包包含离线数据质量报告和完整问题清单，便于按工作表和位置回查原始数据。')
   if a['base']:
    st.caption(f'末年统计沿用结果展示的筛选条件：五年累计增长超过{a["growth_threshold_pct"]}%，末年排放量不低于第75百分位数。')
-  package,report=build_exports(result)
+  # Bind the current result. Changing the growth control replaces its analysis later.
+  snapshot = dict(result)
+  def download_package():
+   return build_exports(snapshot)[0]
+  def download_record():
+   from pipeline import processing_report
+   return processing_report(snapshot)
+  def download_workbook():
+   from research_book import full_period_book
+   return full_period_book(snapshot['records'], snapshot['file']['sha256'])
   c1,c2=st.columns(2)
-  c1.download_button('下载本次成果包ZIP',package,'数据处理成果.zip','application/zip',type='primary',width='stretch')
-  c2.download_button('下载完整处理记录JSON',report,'处理记录.json','application/json',width='stretch')
+  with c1:
+   st.download_button('下载本次成果包ZIP',download_package,'数据处理成果.zip','application/zip',
+                      on_click='ignore',type='primary',width='stretch')
+  with c2:
+   st.download_button('下载完整处理记录JSON',download_record,'处理记录.json','application/json',
+                      on_click='ignore',width='stretch')
+  if records:
+   first,last=a['years'][0],a['years'][-1]
+   st.download_button('下载全时段分析工作簿', download_workbook, f'全部地区_{first}-{last}.xlsx',
+                      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                      on_click='ignore',width='stretch')
+   st.caption(f'全时段工作簿使用全部 {len(a["provinces"])} 个地区、{first} 至 {last} 年的有效数据。'
+              '如需指定地区和年份，请到「结果展示」开启「多地区趋势对比」。')
   st.caption('文件≤3MB，输入≤50,000条，Excel解压后≤32MB。仅支持指定省级碳排放结构。上传文件保留在当前会话内存中，不写入长期存储。')
  st.divider()
  if stage<4:st.button('下一步：'+STEPS[stage+1][4:],on_click=change_stage,args=(STEPS[stage+1],),type='primary')
