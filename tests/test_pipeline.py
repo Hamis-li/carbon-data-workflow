@@ -184,4 +184,113 @@ class PipelineTests(unittest.TestCase):
  def test_bad_input(self):
   with self.assertRaises(ValueError):process_file(b'wrong,header\n1,2','bad.csv')
   with self.assertRaises(ValueError):process_file(b'a'*4000000,'huge.csv')
+
+class AttributionTests(unittest.TestCase):
+ def test_single_region_trend_preserves_unobserved_years(self):
+  from charts import trend
+  rows=[dict(province='北京',year=2018,total_mt=0),dict(province='北京',year=2021,total_mt=2),
+        dict(province='河北',year=2020,total_mt=3)]
+  beijing=trend(rows,'北京').data[0]
+  self.assertEqual(list(beijing.x),[2018,2019,2020,2021])
+  self.assertEqual(list(beijing.y),[0,None,None,2])
+  self.assertFalse(beijing.connectgaps)
+  self.assertEqual(list(trend(rows).data[0].y),[0,None,3,2])
+
+ def test_signed_contributions_with_decline_and_missing_endpoint(self):
+  from attribution import ABS_SHARE, NET_SHARE, compare, describe
+  records,_,_=clean_records([
+   dict(province=p,year=y,total_mt=v) for p,y,v in [
+    ('北京',2018,10),('北京',2020,16),('天津',2018,20),('天津',2020,10),
+    ('河北',2018,90),('河北',2019,0),('福建',2019,50),('陕西',2020,500)]])
+  selected=['天津','北京','河北','福建','山西']
+  result=compare(records,2018,2020,selected)
+  self.assertEqual(result['excluded'],['河北','福建','山西'])
+  self.assertEqual((result['coverage'],result['positive'],result['negative'],result['net']),(2,6,-10,-4))
+  self.assertEqual([r[NET_SHARE] for r in result['regions']],[-150,250])
+  self.assertEqual([r[ABS_SHARE] for r in result['regions']],[37.5,62.5])
+  self.assertFalse(result['sources'])
+  rows=comparison_rows(records,selected,2018,2020)
+  stats=describe(rows,selected)
+  self.assertEqual([s['年均值'] for s in stats],[15,13,45,50,None])
+  self.assertEqual(stats[2]['最低值'],0)
+  self.assertEqual([s['缺测年数'] for s in stats],[1,1,1,2,3])
+
+ def test_contributions_do_not_divide_by_cancellation_or_no_movement(self):
+  from attribution import ABS_SHARE, NET_SHARE, compare
+  for a,b,c,d,shares in [
+    (0,1,1,0,[50,50]),(.1,.2,.3,.2,[50,50]),(2,2,0,0,[None,None])]:
+   with self.subTest(endpoints=(a,b,c,d)):
+    rows=[dict(province=p,year=y,total_mt=v) for p,y,v in [
+     ('北京',2018,a),('北京',2020,b),('天津',2018,c),('天津',2020,d)]]
+    result=compare(rows,2018,2020)
+    self.assertIsNone(result['denominator'])
+    for row,expected in zip(result['regions'],shares):
+     self.assertIsNone(row[NET_SHARE])
+     if expected is None:self.assertIsNone(row[ABS_SHARE])
+     else:self.assertAlmostEqual(row[ABS_SHARE],expected)
+     if row['起年总量']==0:self.assertIsNone(row['累计增长率'])
+
+ def test_incomplete_components_do_not_force_partial_attribution(self):
+  from attribution import NET_SHARE, compare
+  rows=[dict(province='北京',year=y,total_mt=t,coal_mt=c,oil_mt=o,gas_mt=0,cement_mt=0)
+        for y,t,c,o in [(2019,10,8,2),(2022,12,6,6)]]
+  result=compare(rows,2019,2022)
+  self.assertEqual([r[NET_SHARE] for r in result['sources']],[-100,200,0,0])
+  self.assertEqual(result['residual'],0)
+  rows[1]['total_mt']+=.0000005
+  self.assertAlmostEqual(compare(rows,2019,2022)['residual'],.0000005)
+  rows[1]['gas_mt']=None
+  result=compare(rows,2019,2022)
+  self.assertEqual(result['regions'][0][NET_SHARE],100)
+  self.assertEqual(result['sources'],[])
+  self.assertIsNone(result['residual'])
+
+ def test_same_year_unpaired_and_overflow(self):
+  from attribution import NET_SHARE, compare
+  from research import sensitivity
+  rows=[dict(province='北京',year=2019,total_mt=0),dict(province='天津',year=2022,total_mt=1)]
+  self.assertEqual(compare(rows,2019,2019)['coverage'],0)
+  self.assertEqual(compare([],2019,2022)['coverage'],0)
+  self.assertIsNone(sensitivity(rows,2022)[0]['地区数量'])
+  rows=[dict(province=p,year=y,total_mt=v) for p in ['北京','天津'] for y,v in [(2019,0),(2022,1e308)]]
+  result=compare(rows,2019,2022)
+  self.assertIsNone(result['net'])
+  self.assertIsNone(result['regions'][0][NET_SHARE])
+  json.dumps(result,allow_nan=False)
+
+ def test_research_workbook_reconciles_to_sample(self):
+  from app_assets import sample_bytes
+  from attribution import NET_SHARE, compare, describe
+  from research_book import research_book
+  sample=process_file(sample_bytes(),'sample.xlsx')
+  regions=['北京','天津']
+  annual=comparison_rows(sample['records'],regions,1997,2022)
+  result=compare(sample['records'],1997,2022,regions)
+  payload=research_book(annual,describe(annual,regions),result,sample['file']['sha256'])
+  book=openpyxl.load_workbook(io.BytesIO(payload))
+  self.assertEqual(len(book['可编辑图表']._charts),3)
+  self.assertEqual(book['逐年数据'].dimensions,'A1:C27')
+  notes=dict(list(book['口径与汇总'].values)[1:])
+  self.assertEqual(notes['输入文件 SHA-256'],sample['file']['sha256'])
+  self.assertAlmostEqual(notes['净变化'],88.7415957111111)
+  for title in ['地区贡献','来源贡献']:
+   sheet=book[title]
+   headers=list(next(sheet.values))
+   self.assertAlmostEqual(sum(r[headers.index(NET_SHARE)] for r in list(sheet.values)[1:]),100)
+   self.assertAlmostEqual(sum(r[headers.index('增加量')] for r in list(sheet.values)[1:]),notes['净变化'])
+  self.assertFalse(any(c.data_type=='f' for s in book for row in s for c in row))
+
+ def test_research_workbook_keeps_gaps_and_absent_contributions(self):
+  from attribution import compare, describe
+  from research_book import research_book
+  regions=['北京','河北']
+  rows=[dict(province='北京',year=2018,total_mt=0),dict(province='河北',year=2020,total_mt=1)]
+  annual=comparison_rows(rows,regions,2018,2020)
+  payload=research_book(annual,describe(annual,regions),compare(rows,2018,2020),'0'*64)
+  book=openpyxl.load_workbook(io.BytesIO(payload))
+  self.assertEqual(list(book['逐年数据'].values)[1:],[(2018,0,None),(2019,None,None),(2020,None,1)])
+  self.assertNotIn('地区贡献',book.sheetnames)
+  self.assertNotIn('来源贡献',book.sheetnames)
+  self.assertEqual(book['可编辑图表']._charts[0].display_blanks,'gap')
+
 if __name__=='__main__':unittest.main()

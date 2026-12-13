@@ -16,7 +16,12 @@ def trend(records,province='全部'):
  df=pd.DataFrame(records)
  if province!='全部':df=df[df.province==province]
  out=df.groupby('year').agg(total_mt=('total_mt','sum'),coverage=('province','nunique')).reset_index()
- fig=go.Figure(go.Scatter(x=out.year.tolist(),y=out.total_mt.tolist(),mode='lines+markers',line={'color':'#a96642','width':2.5},marker={'size':6},customdata=out.coverage.tolist(),hovertemplate='%{x}年<br>%{y:,.2f} 百万吨<br>有值地区：%{customdata}个<extra></extra>'))
+ # Plotly otherwise connects observed years across unobserved intervals.
+ lookup={r.year:r for r in out.itertuples()}
+ years=list(range(min(lookup),max(lookup)+1)) if lookup else []
+ values=[lookup[y].total_mt if y in lookup else None for y in years]
+ coverage=[lookup[y].coverage if y in lookup else None for y in years]
+ fig=go.Figure(go.Scatter(x=years,y=values,connectgaps=False,mode='lines+markers',line={'color':'#a96642','width':2.5},marker={'size':6},customdata=coverage,hovertemplate='%{x}年<br>%{y:,.2f} 百万吨<br>有值地区：%{customdata}个<extra></extra>'))
  fig=style(fig,'年度排放量变化' if province=='全部' else province+'的年度变化');fig.update_xaxes(title='年份',tickformat='d');fig.update_yaxes(title='已知地区排放合计 / 百万吨',rangemode='tozero');return fig
 
 def ranking(records,year):
