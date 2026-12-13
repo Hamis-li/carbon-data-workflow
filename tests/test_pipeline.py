@@ -1,10 +1,43 @@
 import csv,io,json,sys,unittest,zipfile
 from datetime import datetime,timedelta
 from pathlib import Path
+from unittest.mock import patch
+import openpyxl
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from pipeline import process_file,clean_records,analyse,province_name,with_growth_threshold,build_exports
 ROOT=Path(__file__).resolve().parents[1]
 class PipelineTests(unittest.TestCase):
+ def streaming_excel(self,rows,name='数据',annual=False):
+  wb=openpyxl.Workbook(write_only=True)
+  if annual:wb.create_sheet('NOTE').append(['单位 Mt'])
+  sheet=wb.create_sheet(name)
+  for row in rows:sheet.append(row)
+  buf=io.BytesIO()
+  wb.save(buf)
+  return buf.getvalue()
+ def test_excel_without_dimensions(self):
+  header=['province','year','total_mt']
+  content=self.streaming_excel([header,[],['北京',2022,100]+[None]*96+['备注']])
+  result=process_file(content,'table.xlsx')
+  self.assertEqual(result['summary']['kept'],1)
+  self.assertEqual(result['records'][0]['source_row'],3)
+  self.assertEqual(result['raw_preview'][2][:3],['北京',2022,100])
+  self.assertEqual(len(result['raw_preview'][2]),8)
+ def test_excel_without_dimensions_limits(self):
+  header=['province','year','total_mt']
+  row=['北京',2022,100]
+  with patch('pipeline.MAX_ROWS',1):
+   self.assertEqual(process_file(self.streaming_excel([header,row]),'ok.xlsx')['summary']['kept'],1)
+   for rows in ([header,[],row],[header,row+[None]*97+['超宽']],[header+[None]*97+['超宽'],row]):
+    with self.assertRaisesRegex(ValueError,'50,000条或100列'):
+     process_file(self.streaming_excel(rows),'large.xlsx')
+ def test_annual_excel_without_dimensions(self):
+  rows=[['地区',None,'北京'],['煤',None,40],['油',None,30],['气',None,20],['水泥',None,10],['Total apparent CO2 emissions',None,100]]
+  result=process_file(self.streaming_excel(rows,'2022',annual=True),'annual.xlsx')
+  self.assertEqual(result['records'][0]['total_mt'],100)
+  self.assertEqual(result['records'][0]['source_column'],'C')
+  with self.assertRaisesRegex(ValueError,'第6行'):
+   process_file(self.streaming_excel(rows[:3],'2022',annual=True),'short.xlsx')
  def test_original_workbook(self):
   from app_assets import sample_bytes
   r=process_file(sample_bytes(),'sample.xlsx')
@@ -86,7 +119,6 @@ class PipelineTests(unittest.TestCase):
    exported=next(csv.DictReader(io.StringIO(z.read('末年统计.csv').decode('utf-8-sig'))))
    self.assertEqual((exported['growth_pct'],exported['yoy_pct'],exported['focus']),('','','False'))
  def test_export_keeps_selected_threshold_and_excel_dates(self):
-  import openpyxl
   wb=openpyxl.Workbook()
   wb.active.append(['province','year','total_mt','updated','elapsed'])
   for year,value in [(2017,100),(2022,115)]:
