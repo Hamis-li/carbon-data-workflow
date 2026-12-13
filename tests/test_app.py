@@ -69,6 +69,38 @@ def test_upload_quality_and_comparison():
  assert at.session_state['result']['quality']['expected']==0
  at.sidebar.radio[0].set_value('05  云端与 Docker').run()
  assert not at.exception and any('成果包ZIP' in b.label for b in at.download_button)
+ assert not any('全时段分析工作簿' in b.label for b in at.download_button)
+
+def test_full_period_downloads_are_deferred_and_consistent():
+ import io
+ import zipfile
+ import openpyxl
+ at=AppTest.from_file(str(ROOT/'app.py'),default_timeout=30).run()
+ next(b for b in at.button if b.label=='一键体验示例').click().run()
+ def capture():
+  with patch.object(st,'download_button',wraps=st.download_button) as buttons:
+   with patch('pipeline.safe_csv') as package, patch('openpyxl.Workbook.save') as save:
+    at.sidebar.radio[0].set_value('05  云端与 Docker').run()
+    assert not at.exception,[e.message for e in at.exception]
+    package.assert_not_called()
+    save.assert_not_called()
+  exports={c.args[0]:c.args[1] for c in buttons.call_args_list if callable(c.args[1])}
+  assert len(exports)==3
+  return exports
+ first=capture()
+ at.sidebar.radio[0].set_value('04  结果展示').run()
+ next(s for s in at.selectbox if s.label=='五年累计增长超过（%）').set_value(20).run()
+ second=capture()
+ for controls,threshold in [(second,20),(first,10)]:
+  with patch('zipfile.ZipFile') as writer:
+   report=controls['下载完整处理记录JSON']()
+   writer.assert_not_called()
+  assert json.loads(report)['analysis']['growth_threshold_pct']==threshold
+  with zipfile.ZipFile(io.BytesIO(controls['下载本次成果包ZIP']())) as package:
+   assert package.read('完整处理记录.json')==report
+ book=openpyxl.load_workbook(io.BytesIO(first['下载全时段分析工作簿']()))
+ assert book['逐年数据'].max_row==27 and book['逐年数据'].max_column==31
+ assert book['地区贡献'].max_row==31 and book['来源贡献'].max_row==5
 
 def test_previous_session_after_upgrade():
  at=AppTest.from_file(str(ROOT/'app.py'),default_timeout=30)
@@ -113,4 +145,5 @@ if __name__=='__main__':
  test_upload_quality_and_comparison()
  test_previous_session_after_upgrade()
  test_research_book_tracks_selection_and_defers_work()
+ test_full_period_downloads_are_deferred_and_consistent()
  print('Navigation, deferred charts and research workbooks, diagnostics and comparison passed')
