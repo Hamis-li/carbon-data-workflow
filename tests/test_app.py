@@ -10,5 +10,16 @@ def test_demo_navigation():
  for stage in ['03  整理表达','04  结果展示','05  云端与 Docker']:
   at.sidebar.radio[0].set_value(stage).run()
   assert not at.exception,[e.message for e in at.exception]
- return True
-if __name__=='__main__':print('App navigation:',test_demo_navigation())
+  if stage.startswith('04'):
+   control=next(s for s in at.selectbox if s.label=='五年累计增长超过（%）')
+   control.set_value(20).run()
+   assert not at.exception
+ a=at.session_state['result']['analysis']
+ assert a['growth_threshold_pct']==20
+ assert sum(row['focus'] for row in a['features'])==4
+ at.sidebar.radio[0].set_value('04  结果展示').run()
+ assert next(s for s in at.selectbox if s.label=='五年累计增长超过（%）').value==20
+ assert not at.exception
+if __name__=='__main__':
+ test_demo_navigation()
+ print('App navigation and growth selection passed')

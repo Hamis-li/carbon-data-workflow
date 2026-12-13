@@ -1,7 +1,7 @@
 """Shared server-side pipeline for Streamlit, tests and Docker."""
 from __future__ import annotations
 import csv,hashlib,io,json,math,time,uuid,zipfile
-from datetime import datetime,timezone
+from datetime import date,datetime,time as clock_time,timezone
 import pandas as pd
 import openpyxl
 
@@ -90,7 +90,8 @@ def read_source(content:bytes,filename:str,unit='mt'):
 
 def clean_records(raw,unit='mt'):
  if unit not in ['mt','tonnes']:raise ValueError('请选择有效排放单位。')
- factor=1e-6 if unit=='tonnes' else 1;groups={};issues=[];changes={'renamed':0,'derived':0,'converted':0,'exact_duplicates':0,'conflicts':0}
+ units_per_mt=1_000_000 if unit=='tonnes' else 1
+ groups={};issues=[];changes={'renamed':0,'derived':0,'converted':0,'exact_duplicates':0,'conflicts':0}
  def issue(r,reason):issues.append({'province':str(r.get('province') or ''),'year':str(r.get('year') or ''),'source_sheet':r.get('source_sheet',''),'source_row':r.get('source_row'),'reason':reason})
  for r in raw:
   province=province_name(r.get('province'))
@@ -100,13 +101,22 @@ def clean_records(raw,unit='mt'):
   vals={k:number(r.get(k)) for k in NUMERIC}
   if any(v is not None and (not math.isfinite(v) or v<0) for v in vals.values()):issue(r,'排放量含无效数字或负数');continue
   complete=all(vals[k] is not None for k in PARTS)
-  if vals['total_mt'] is None:
-   if complete:vals['total_mt']=sum(vals[k] for k in PARTS);changes['derived']+=1
-   else:issue(r,'总量缺失且分项不完整，未填0');continue
-  if complete and abs(sum(vals[k] for k in PARTS)-vals['total_mt'])>max(1e-6,vals['total_mt']*1e-6):issue(r,'四项之和与总量不一致');continue
+  if complete:
+   parts_total=sum(vals[k] for k in PARTS)
+   if not math.isfinite(parts_total):
+    issue(r,'四项之和超出有效数字范围');continue
+   if vals['total_mt'] is None:
+    vals['total_mt']=parts_total;changes['derived']+=1
+   # Compare in input units. The absolute tolerance is one tonne in both formats.
+   tolerance=max(1e-6*units_per_mt,vals['total_mt']*1e-6)
+   difference=abs(parts_total-vals['total_mt'])
+   if difference>tolerance and not math.isclose(difference,tolerance,rel_tol=1e-10):
+    issue(r,'四项之和与总量不一致');continue
+  elif vals['total_mt'] is None:
+   issue(r,'总量缺失且分项不完整，未填0');continue
   if str(r.get('province')).strip()!=province:changes['renamed']+=1
-  if factor!=1:changes['converted']+=1
-  item={'province':province,'province_code':CODE_MAP[province],'year':int(year),**{k:v*factor if v is not None else None for k,v in vals.items()},**{k:r.get(k) for k in ['source_sheet','source_row','source_column']}}
+  if units_per_mt!=1:changes['converted']+=1
+  item={'province':province,'province_code':CODE_MAP[province],'year':int(year),**{k:v/units_per_mt if v is not None else None for k,v in vals.items()},**{k:r.get(k) for k in ['source_sheet','source_row','source_column']}}
   groups.setdefault((province,int(year)),[]).append(item)
  records=[]
  for group in groups.values():
@@ -119,20 +129,46 @@ def clean_records(raw,unit='mt'):
  records.sort(key=lambda r:(r['province_code'],r['year']))
  return records,issues,changes
 
+def growth_exceeds(value, threshold):
+ # A mathematically exact 10% can be represented as 10.000000000000009%.
+ return value is not None and value>threshold and not math.isclose(value,threshold,rel_tol=0,abs_tol=1e-12)
+
+def with_growth_threshold(analysis, growth_pct):
+ """Update the selection for plots and exports without recomputing annual totals."""
+ features=[]
+ for row in analysis['features']:
+  growth=row['growth_pct']
+  focus=growth_exceeds(growth,growth_pct) and row['total_mt']>=analysis['threshold']
+  features.append({**row,'focus':focus})
+ return {**analysis,'growth_threshold_pct':growth_pct,'features':features}
+
 def analyse(records):
- if not records:return {'years':[],'provinces':[],'annual':[],'features':[],'latest':None,'base':None,'threshold':None,'missing_regions':PROVINCES}
- df=pd.DataFrame(records);years=sorted(df.year.unique().tolist());provinces=list(df.province.unique());latest=int(years[-1]);base=latest-5 if latest-5 in years else None
- lookup={(r['province'],r['year']):r for r in records};annual=[]
+ if not records:return {'years':[],'provinces':[],'annual':[],'features':[],'latest':None,'base':None,'threshold':None,'growth_threshold_pct':10,'missing_regions':PROVINCES}
+ # Cleaning leaves at most one row per province and year. Index it once.
+ by_year={}
+ for row in records:
+  by_year.setdefault(row['year'],{})[row['province']]=row
+ years=sorted(by_year)
+ provinces=list(dict.fromkeys(r['province'] for r in records))
+ annual=[]
  for year in years:
-  rows=df[df.year==year];annual.append({'year':int(year),'total_mt':float(rows.total_mt.sum()),'coverage':len(rows),'complete':len(rows)==len(provinces)})
- recent=df[df.year==latest];threshold=float(recent.total_mt.quantile(.75));features=[]
- for r in recent.to_dict('records'):
-  before=lookup.get((r['province'],base));prev=lookup.get((r['province'],latest-1))
-  growth=(r['total_mt']/before['total_mt']-1)*100 if before and before['total_mt']>0 else None
-  yoy=(r['total_mt']/prev['total_mt']-1)*100 if prev and prev['total_mt']>0 else None
-  features.append({**r,'growth_pct':growth,'yoy_pct':yoy,'focus':bool(growth is not None and r['total_mt']>=threshold and growth>10)})
+  rows=by_year[year]
+  total=sum(r['total_mt'] for r in rows.values())
+  annual.append({'year':year,'total_mt':total,'coverage':len(rows),'complete':len(rows)==len(provinces)})
+ latest=years[-1]
+ base=latest-5 if latest-5 in by_year else None
+ recent=by_year[latest]
+ threshold=float(pd.Series([r['total_mt'] for r in recent.values()]).quantile(.75))
+
+ def change(row,year):
+  earlier=by_year.get(year,{}).get(row['province'])
+  if earlier and earlier['total_mt']>0:
+   return (row['total_mt']-earlier['total_mt'])/earlier['total_mt']*100
+
+ features=[{**r,'growth_pct':change(r,base),'yoy_pct':change(r,latest-1)} for r in recent.values()]
  features.sort(key=lambda r:-r['total_mt'])
- return {'years':[int(y) for y in years],'provinces':provinces,'annual':annual,'features':features,'latest':latest,'base':base,'threshold':threshold,'missing_regions':[p for p in PROVINCES if p not in recent.province.tolist()]}
+ analysis={'years':years,'provinces':provinces,'annual':annual,'features':features,'latest':latest,'base':base,'threshold':threshold,'missing_regions':[p for p in PROVINCES if p not in recent]}
+ return with_growth_threshold(analysis,10)
 
 def process_file(content:bytes,filename:str,unit='mt'):
  start=time.perf_counter();raw,kind,preview,actual_unit=read_source(content,filename,unit);read_end=time.perf_counter();records,issues,changes=clean_records(raw,actual_unit);clean_end=time.perf_counter();analysis=analyse(records);end=time.perf_counter()
@@ -149,5 +185,20 @@ def safe_csv(rows,columns=None):
 def json_safe(value):
  if isinstance(value,dict):return {k:json_safe(v) for k,v in value.items()}
  if isinstance(value,list):return [json_safe(v) for v in value]
+ if isinstance(value,(date,clock_time)):return value.isoformat()
  if isinstance(value,float) and not math.isfinite(value):return None
  return value
+
+def build_exports(result):
+ """Use the same filtered analysis and JSON bytes for both downloads."""
+ report=json.dumps(json_safe(result),ensure_ascii=False,indent=2,allow_nan=False).encode('utf-8')
+ package=io.BytesIO()
+ info=result['file']
+ sources=f"输入文件：{info['name']}\n文件SHA-256：{info['sha256']}\n地图：所提供的标准地图矢量数据包，标注审图号GS(2020)4619号。"
+ with zipfile.ZipFile(package,'w',zipfile.ZIP_DEFLATED) as archive:
+  archive.writestr('统一格式数据.csv',safe_csv(result['records'],COLUMNS))
+  archive.writestr('问题清单.csv',safe_csv(result['issues'],['province','year','source_sheet','source_row','reason']))
+  archive.writestr('末年统计.csv',safe_csv(result['analysis']['features'],[*COLUMNS,'growth_pct','yoy_pct','focus']))
+  archive.writestr('完整处理记录.json',report)
+  archive.writestr('数据来源与规则.txt',sources+'\n\n'+'\n'.join(result['rules']))
+ return package.getvalue(),report
