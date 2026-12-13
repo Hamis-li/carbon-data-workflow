@@ -71,6 +71,10 @@ st.title(['从一份表格开始','先看数据，哪里需要处理','把数据
 st.caption(['上传Excel或CSV，服务器完成检查、整理与计算，再生成可下载的结果。','每条合并或隔离记录都能查看原因，不悄悄改掉问题值。','一行代表一个省份的一年，名称、年份和单位统一。','图表来自本次处理后的数据，暖色越深表示排放量越大。','当前功能与后续扩展分开说明，不把Docker当作分布式计算。'][stage])
 if st.session_state.last_error:st.error(st.session_state.last_error)
 result=st.session_state.result
+if result is not None and 'quality' not in result:
+ # A session may outlive a release. The original file is required for a new diagnosis.
+ st.warning('当前结果来自旧版处理流程。请返回上传数据页重新处理文件，或重新运行示例以生成质量报告。')
+ result=None
 
 if stage==0:
  left,right=st.columns([1.15,1],gap='large')

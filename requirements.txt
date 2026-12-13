@@ -1,5 +1,8 @@
+# Streamlit Cloud and Docker share these pins. The charts use deferred downloads.
 streamlit==1.63.0
+plotly==6.6.0
+
+# Data quality reports, Excel input and XML parsing
 pandas==2.3.3
 openpyxl==3.1.5
-plotly==6.6.0
 defusedxml==0.7.1

@@ -70,8 +70,18 @@ def test_upload_quality_and_comparison():
  at.sidebar.radio[0].set_value('05  云端与 Docker').run()
  assert not at.exception and any('成果包ZIP' in b.label for b in at.download_button)
 
+def test_previous_session_after_upgrade():
+ at=AppTest.from_file(str(ROOT/'app.py'),default_timeout=30)
+ at.session_state['result']={'summary':{'kept':780}}
+ at.session_state['stage']='02  清洗检查'
+ at.run()
+ assert not at.exception and any('旧版处理流程' in w.value for w in at.warning)
+ next(b for b in at.button if b.label=='一键体验示例').click().run()
+ assert not at.exception and at.session_state['result']['quality']['expected']==780
+
 if __name__=='__main__':
  test_demo_navigation()
  test_chart_exports_on_demand()
  test_upload_quality_and_comparison()
+ test_previous_session_after_upgrade()
  print('Navigation, deferred charts, upload diagnostics and comparison passed')
