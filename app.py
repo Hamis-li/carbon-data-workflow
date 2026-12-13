@@ -46,7 +46,10 @@ def table(records,columns=None,height=None):
 
 def chart(fig,key):
  st.plotly_chart(fig,width='stretch',key=key,config={'displaylogo':False,'toImageButtonOptions':{'format':'svg','filename':key,'height':None,'width':None},'scrollZoom':False})
- st.download_button('下载此图交互页面',fig.to_html(include_plotlyjs=True).encode('utf-8'),file_name=key+'.html',mime='text/html',key='dl-'+key)
+ # Bind this render's figure. Generate the offline Plotly bundle only on download.
+ def offline_page():
+  return fig.to_html(include_plotlyjs=True).encode('utf-8')
+ st.download_button('下载此图交互页面',offline_page,file_name=key+'.html',mime='text/html',key='dl-'+key,on_click='ignore')
 
 with st.sidebar:
  st.markdown('## ▥ 碳数工坊')
