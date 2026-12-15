@@ -6,9 +6,73 @@ import openpyxl
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from pipeline import process_file,clean_records,analyse,province_name,with_growth_threshold,build_exports
 from quality import quality_html
+from repair_book import repair_book
 from research import comparison_rows
 ROOT=Path(__file__).resolve().parents[1]
 class PipelineTests(unittest.TestCase):
+ def test_heatmap_reserves_empty_years_and_regions_with_only_rejected_rows(self):
+  from charts import heatmap
+  source=process_file(b'province,year,total_mt\nBeijing,2020,0\nBeijing,2022,8\nHebei,2023,-5\n','gaps.csv')
+  plot=heatmap(source['records'],{'features':source['analysis']['features'],'provinces':['北京','河北'],'years':[2020,2022,2023]}).data[0]
+  self.assertEqual(list(plot.x),[2020,2021,2022,2023])
+  self.assertEqual(list(plot.y),['北京','河北'])
+  self.assertEqual([list(row) for row in plot.z],[[0,None,8,None],[None]*4])
+  self.assertFalse(plot.connectgaps)
+
+ def test_repair_workbook_keeps_zeros_and_rechecks_partial_and_full_edits(self):
+  result=process_file((ROOT/'data/gaps-example.csv').read_bytes(),'gaps.csv')
+  self.assertEqual(result['quality']['gaps'],[
+   {'province':'北京','year':2021,'status':'未提供'},
+   {'province':'天津','year':2021,'status':'未保留'}])
+  book=openpyxl.load_workbook(io.BytesIO(repair_book(result)))
+  sheet=book.active
+  self.assertEqual(sheet.max_row,10)
+  self.assertEqual(list(sheet.values)[1:3],[
+   ('北京',2021,None,None,None,None,None,'未提供',None),
+   ('天津',2021,None,None,None,None,None,'未保留','第 5 行')])
+  self.assertEqual(sheet['C4'].value,0)
+  self.assertIn(result['file']['sha256'],[c.value for c in book['补录说明']['B']])
+  for total,kept in [(None,7),(-1,7),(5,8)]:
+   sheet['C2']=total
+   buf=io.BytesIO();book.save(buf)
+   edited=process_file(buf.getvalue(),'corrected.xlsx')
+   self.assertEqual(edited['summary']['kept'],kept)
+   self.assertEqual(edited['quality']['rejected'],9-kept)
+  for col,value in zip('DEFG',[1,2,3,7]):sheet[f'{col}3']=value
+  buf=io.BytesIO();book.save(buf)
+  edited=process_file(buf.getvalue(),'corrected.xlsx')
+  self.assertEqual(edited['summary'],{'input':9,'kept':9,'excluded':0})
+  self.assertEqual(edited['quality']['gaps'],[])
+  self.assertEqual([r['total_mt'] for r in edited['records']],[0,5,18,12,13,14,15,16,17])
+
+ def test_repair_workbook_normalizes_tonnes_once_and_never_copies_untrusted_metadata(self):
+  header=['province','year','total_mt','coal_mt','oil_mt','gas_mt','cement_mt']
+  raw=self.streaming_excel([header,['北京',2021,3500000,1000000,500000,2000000,0],
+                            ['Tianjin','2021.0',1],['天津',2021,2],['unknown',2021,3]],name='=1+5')
+  source=process_file(raw,'=1+6.xlsx','tonnes')
+  buf=repair_book(source)
+  book=openpyxl.load_workbook(io.BytesIO(buf))
+  self.assertEqual(book.active.max_row,3)
+  self.assertEqual(book.active['I2'].value,'第 3 行、第 4 行')
+  self.assertFalse(any(c.data_type=='f' for sheet in book for row in sheet for c in row))
+  self.assertFalse(any('=1+' in str(c.value) for sheet in book for row in sheet for c in row))
+  reloaded=process_file(buf,'edited.xlsx','tonnes')
+  self.assertEqual(reloaded['file']['input_unit'],'mt')
+  self.assertEqual(reloaded['changes']['converted'],0)
+  row=reloaded['records'][0]
+  self.assertEqual([row[k] for k in header[2:]],[3.5,1,0.5,2,0])
+  # A similarly named sheet in an unrelated workbook must respect the user's selection.
+  raw=self.streaming_excel([header,['北京',2021,3500000]],name=book.active.title)
+  self.assertEqual(process_file(raw,'user.xlsx','tonnes')['records'][0]['total_mt'],3.5)
+
+ def test_repair_workbook_handles_all_invalid_and_full_calendar(self):
+  source=process_file(b'province,year,total_mt\nBeijing,2020,-1\nTianjin,2022,-5\n','bad.csv')
+  self.assertEqual(source['records'],[])
+  sheet=openpyxl.load_workbook(io.BytesIO(repair_book(source))).active
+  self.assertEqual(sheet.max_row,7)
+  self.assertEqual([row[1] for row in list(sheet.values)[1:]],[2020,2020,2021,2021,2022,2022])
+  self.assertTrue(all(cell.value is None for cell in sheet['C'][1:]))
+
  def test_mixed_year_tokens_and_repeated_names_preserve_source_rows(self):
   raw=[{'province':p,'year':y,'total_mt':'12.5','source_row':i}
        for i,(p,y) in enumerate([('Beijing','2021'),('北京','2021.0'),('Beijing',2022.0),

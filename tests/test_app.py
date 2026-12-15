@@ -25,6 +25,51 @@ def test_demo_navigation():
  assert next(s for s in at.selectbox if s.label=='五年累计增长超过（%）').value==20
  assert not at.exception
 
+def test_gap_workbook_download_and_reupload():
+ import io
+ import openpyxl
+ at=AppTest.from_file(str(ROOT/'app.py'),default_timeout=30).run()
+ with patch.object(st,'download_button',wraps=st.download_button) as buttons:
+  with patch('openpyxl.Workbook.save') as save:
+   next(b for b in at.button if b.label=='试试缺年数据').click().run()
+   assert not at.exception,[e.message for e in at.exception]
+   save.assert_not_called()
+  download=next(c.args[1] for c in buttons.call_args_list if c.args[0]=='下载缺口补录工作簿')
+ quality=at.session_state['result']['quality']
+ assert (quality['expected'],quality['absent'],quality['rejected'])==(9,1,1)
+ assert at.session_state['result']['summary']['kept']==7
+ at.sidebar.radio[0].set_value('01  上传数据').run()
+ next(b for b in at.button if b.label=='一键体验示例').click().run()
+ assert not at.exception and not any('补录工作簿' in b.label for b in at.download_button)
+ # The callback belongs to the earlier result even after a new run.
+ wb=openpyxl.load_workbook(io.BytesIO(download()))
+ assert wb.active.max_row==10
+ wb.active['C2']=10
+ wb.active['C3']=13
+ buf=io.BytesIO();wb.save(buf)
+ at.sidebar.radio[0].set_value('01  上传数据').run()
+ at.selectbox[0].set_value('吨二氧化碳').run()
+ at.file_uploader[0].upload('fixed.xlsx',buf.getvalue(),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet').run()
+ next(b for b in at.button if b.label=='开始处理上传数据').click().run()
+ assert not at.exception,[e.message for e in at.exception]
+ assert at.session_state['result']['summary']['kept']==9
+ assert at.session_state['result']['records'][1]['total_mt']==10
+ assert not any('补录工作簿' in b.label for b in at.download_button)
+
+def test_partial_data_shortcut_preserves_full_heatmap_scope():
+ at=AppTest.from_file(str(ROOT/'app.py'),default_timeout=30).run()
+ data=b'province,year,total_mt\nBeijing,2020,0\nBeijing,2022,8\nHebei,2023,-5\n'
+ at.file_uploader[0].upload('incomplete.csv',data,'text/csv').run()
+ next(b for b in at.button if b.label=='开始处理上传数据').click().run()
+ with patch.object(st,'plotly_chart',wraps=st.plotly_chart) as charts:
+  next(b for b in at.button if b.label=='用已保留数据看图').click().run()
+  assert not at.exception,[e.message for e in at.exception]
+  plot=next(c.args[0].data[0] for c in charts.call_args_list if c.kwargs.get('key')=='04_时序热力图')
+ assert list(plot.x)==[2020,2021,2022,2023]
+ assert list(plot.y)==['北京','河北']
+ assert [list(row) for row in plot.z]==[[0,None,8,None],[None]*4]
+ assert any('部分年份或地区' in m.value for m in at.warning)
+
 def test_chart_exports_on_demand():
  at=AppTest.from_file(str(ROOT/'app.py'),default_timeout=30).run()
  next(b for b in at.button if b.label=='一键体验示例').click().run()
@@ -185,6 +230,8 @@ def test_research_book_tracks_selection_and_defers_work():
 
 if __name__=='__main__':
  test_demo_navigation()
+ test_gap_workbook_download_and_reupload()
+ test_partial_data_shortcut_preserves_full_heatmap_scope()
  test_chart_exports_on_demand()
  test_upload_quality_and_comparison()
  test_previous_session_after_upgrade()

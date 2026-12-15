@@ -16,6 +16,9 @@ CODES=[110000,120000,130000,140000,150000,210000,220000,230000,310000,320000,330
 CODE_MAP=dict(zip(PROVINCES,CODES));EN_MAP={a.lower():b for a,b in zip(ENGLISH,PROVINCES)}
 EN_MAP.update({'xizang':'西藏','hongkong':'香港','macau':'澳门'})
 PARTS=['coal_mt','oil_mt','gas_mt','cement_mt'];NUMERIC=['total_mt',*PARTS]
+REPAIR_SHEET='补录_百万吨'
+REPAIR_NOTES='补录说明'
+REPAIR_MARK='碳数工坊 · 省年补录 · Mt CO₂'
 _PART_VALUES=itemgetter(*PARTS)
 COLUMNS=['province','province_code','year',*NUMERIC,'source_sheet','source_row','source_column']
 ISSUE_COLUMNS=['province','year','source_sheet','source_row','source_column','reason']
@@ -154,6 +157,10 @@ def read_source(content:bytes,filename:str,unit='mt'):
   sheet=workbook[workbook.sheetnames[0]]
   preview=[]
   records=tabular_rows(excel_rows(sheet,preview),sheet.title)
+  # An exported repair workbook always holds Mt, even if its source was in tonnes.
+  if (sheet.title==REPAIR_SHEET and REPAIR_NOTES in workbook.sheetnames
+      and workbook[REPAIR_NOTES]['A1'].value==REPAIR_MARK):
+   return records,'省年补录工作簿',preview,'mt'
   return records,'统一字段Excel',preview,unit
  finally:workbook.close()
 
@@ -320,11 +327,13 @@ def diagnose(raw,scope,records,issues,changes):
  lookup={(r['province'],r['year']):r for r in records}
  regions=sorted({p for p,y in scope},key=CODE_MAP.get)
  years=[y for p,y in scope]
- coverage=[]
+ coverage=[];gaps=[]
  if years:
   for year in range(min(years),max(years)+1):
    missing=[p for p in regions if (p,year) not in scope]
    rejected=[p for p in regions if (p,year) in scope and (p,year) not in lookup]
+   gaps.extend({'province':p,'year':year,'status':status}
+               for status,provinces in [('未提供',missing),('未保留',rejected)] for p in provinces)
    coverage.append({'年份':year,'保留地区数':len(regions)-len(missing)-len(rejected),
                     '未提供':'、'.join(missing) or '—','有记录但未保留':'、'.join(rejected) or '—'})
  jumps=[]
@@ -343,7 +352,7 @@ def diagnose(raw,scope,records,issues,changes):
          'incomplete_parts':sum(any(r[k] is None for k in PARTS) for r in records),
          'duplicates':changes['exact_duplicates']+changes['derived_duplicates'],'conflicts':changes['conflicts'],
          'regions':regions,'expected':expected,'absent':expected-len(scope),'rejected':len(scope)-len(records),
-         'coverage':coverage,'reasons':sorted(reasons.values(),key=lambda r:-r['条数']),'jumps':jumps}
+         'coverage':coverage,'gaps':gaps,'reasons':sorted(reasons.values(),key=lambda r:-r['条数']),'jumps':jumps}
 
 def process_file(content:bytes,filename:str,unit='mt'):
  start=time.perf_counter();raw,kind,preview,actual_unit=read_source(content,filename,unit);read_end=time.perf_counter()
