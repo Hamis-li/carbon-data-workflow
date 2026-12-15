@@ -1,7 +1,8 @@
 """Shared server-side pipeline for Streamlit, tests and Docker."""
 from __future__ import annotations
-import csv,hashlib,io,json,math,time,uuid,zipfile
+import csv,hashlib,io,json,math,re,time,uuid,zipfile
 from datetime import date,datetime,time as clock_time,timedelta,timezone
+from operator import itemgetter
 import pandas as pd
 import openpyxl
 from quality import quality_html
@@ -15,10 +16,27 @@ CODES=[110000,120000,130000,140000,150000,210000,220000,230000,310000,320000,330
 CODE_MAP=dict(zip(PROVINCES,CODES));EN_MAP={a.lower():b for a,b in zip(ENGLISH,PROVINCES)}
 EN_MAP.update({'xizang':'西藏','hongkong':'香港','macau':'澳门'})
 PARTS=['coal_mt','oil_mt','gas_mt','cement_mt'];NUMERIC=['total_mt',*PARTS]
+REPAIR_SHEET='补录_百万吨'
+REPAIR_NOTES='补录说明'
+REPAIR_MARK='碳数工坊 · 省年补录 · Mt CO₂'
+_PART_VALUES=itemgetter(*PARTS)
 COLUMNS=['province','province_code','year',*NUMERIC,'source_sheet','source_row','source_column']
 ISSUE_COLUMNS=['province','year','source_sheet','source_row','source_column','reason']
 ALIASES={'province':['province','province_cn','省份','省名','地区'],'year':['year','年份','年'],'total_mt':['total_mt','emission_mt','排放总量（百万吨）','排放量（百万吨）','total','排放总量'],'coal_mt':['coal_mt','煤排放量'],'oil_mt':['oil_mt','石油排放量'],'gas_mt':['gas_mt','天然气排放量'],'cement_mt':['cement_mt','水泥排放量']}
-RULES=['CEADs年度清单只读取第2—6行，第8行后的能源收支明细不重复相加。','统一省名、行政代码、整数年份与百万吨二氧化碳单位。','总量为空但四个分项齐全时，用四项之和补齐并记入修改记录；其他缺失不填0。','完全相同的重复记录只保留一条；同省同年数值冲突则整组隔离。','不能识别的省名、无效年份、负排放、分项不平衡记录单独列出原因。','没有前一年或五年前的正值时，不计算相应增长率；地图缺测保持为空。']
+RULES=['CEADs年度清单按第2—5行标签匹配四项，读取第6行总量，不重复加总能源收支明细。','CSV列数超过表头的记录整行隔离。含逗号的数字或备注请用双引号包围。','统一省名、行政代码、整数年份与百万吨二氧化碳单位。','总量为空但四个分项齐全时，用四项之和补齐并记入修改记录。其他缺失不填0。','完全重复保留一条。分项完全相同且仅派生总量存在浮点舍入差时保留原填总量。其余同省同年数值冲突整组隔离。','不能识别的省名、无效年份、负排放、分项不平衡记录单独列出原因。','没有前一年或五年前的正值时，不计算相应增长率。地图缺测保持为空。']
+
+_MISSING={'','-','—','–','na','n/a','null','nan'}
+_NUMBER=re.compile(r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?')
+_GROUPED=re.compile(r'[+-]?\d{1,3}([,， ])\d{3}(?:\1\d{3})*(?:\.\d*)?(?:[Ee][+-]?\d+)?')
+_EXTRA_FIELDS='CSV 列数超过表头，整行未读取。千分位或备注含逗号时请用双引号包围该字段'
+_ANNUAL_PARTS={
+ label:key for key,labels in {
+  'coal_mt':('raw coal total','coal total','coal','煤','煤炭','原煤','煤排放量','原煤合计'),
+  'oil_mt':('crude oil total','oil total','oil','油','石油','原油','石油排放量','原油合计'),
+  'gas_mt':('natural gas total','natural gas','气','天然气','天然气排放量','天然气合计'),
+  'cement_mt':('cement','cement total','水泥','水泥排放量'),
+ }.items() for label in labels
+}
 
 def province_name(value):
  text=str(value or '').strip()
@@ -27,13 +45,20 @@ def province_name(value):
   if text.endswith(suffix):text=text[:-len(suffix)];break
  return text if text in PROVINCES else None
 
-def number(value):
- if value is None or str(value).strip().lower() in ['', '-', '—','–','na','n/a','null','nan']:return None
- if isinstance(value,bool):return float('nan')
- try:return float(str(value).replace(',','').replace('，','').replace(' ',''))
- except (TypeError,ValueError):return float('nan')
+def number(value,*,grouping=True):
+ """Only remove separators after checking every group. Invalid is not missing."""
+ if value is None:return None
+ if type(value) in (int,float):
+  try:return float(value)
+  except OverflowError:return float('nan')
+ text=str(value).strip()
+ if text.lower() in _MISSING:return None
+ if _NUMBER.fullmatch(text):return float(text)
+ match=_GROUPED.fullmatch(text) if grouping else None
+ if match:return float(text.replace(match[1],''))
+ return float('nan')
 
-def tabular_rows(table,sheet):
+def tabular_rows(table,sheet,*,csv_preview=None):
  rows=iter(table)
  first=next(rows,None)
  if first is None:raise ValueError('文件没有数据记录。')
@@ -44,9 +69,24 @@ def tabular_rows(table,sheet):
   if matches:mapping[key]=matches[0]
  if not all(k in mapping for k in ['province','year','total_mt']):raise ValueError('表头未识别，需要province、year、total_mt。请下载模板后整理。')
  records=[]
+ if csv_preview is not None:
+  csv_preview.append(first[:8])
+  next_line=rows.line_num+1
  for i,row in enumerate(rows,2):
+  source_row=i
+  if csv_preview is not None:
+   if i>MAX_ROWS+1:raise ValueError('输入超过50,000条，请分批上传。')
+   if i<=9:csv_preview.append(row[:8])
+   # One quoted CSV field can span multiple physical lines.
+   source_row,next_line=next_line,rows.line_num+1
   if not any(v is not None and str(v).strip() for v in row):continue
-  records.append({**{key:row[col] if col<len(row) else None for key,col in mapping.items()},'source_sheet':sheet,'source_row':i,'source_column':None})
+  if csv_preview is not None and len(row)>len(header):
+   # A stray comma may have shifted any field, including the province and year.
+   record={'_row_issue':_EXTRA_FIELDS}
+  else:
+   record={key:row[col] if col<len(row) else None for key,col in mapping.items()}
+  record.update(source_sheet=sheet,source_row=source_row,source_column=None)
+  records.append(record)
   if len(records)>MAX_ROWS:raise ValueError('输入超过50,000条，请分批上传。')
  return records
 
@@ -60,18 +100,31 @@ def excel_rows(sheet,preview):
   if i<=9:preview.append(list(row[:8]))
   yield row
 
+def annual_part_rows(top,year):
+ """Use labels instead of assuming that the four components stay in order."""
+ mapping={}
+ for index in range(1,5):
+  labels={' '.join(str(v).split()).casefold() for v in top[index][:2] if v is not None}
+  keys={_ANNUAL_PARTS[label] for label in labels if label in _ANNUAL_PARTS}
+  if len(keys)!=1:
+   why='标签冲突' if keys else '标签缺失或无法识别'
+   raise ValueError(f'{year}年第{index+1}行分项{why}，请核对 A、B 列的煤、石油、天然气和水泥标签。')
+  key=keys.pop()
+  if key in mapping:
+   raise ValueError(f'{year}年第{mapping[key]+1}行和第{index+1}行分项标签重复，请核对四项名称。')
+  mapping[key]=index
+ return mapping
+
 def read_source(content:bytes,filename:str,unit='mt'):
  if len(content)>MAX_BYTES:raise ValueError('文件超过3MB，请分批上传。')
  if filename.lower().endswith('.csv'):
-  try:text=content.decode('utf-8-sig')
-  except UnicodeDecodeError:raise ValueError('CSV请保存为UTF-8编码后上传。')
+  preview=[]
   try:
-   table=[]
-   for row in csv.reader(io.StringIO(text),strict=True):
-    table.append(row)
-    if len(table)>MAX_ROWS+1:raise ValueError('输入超过50,000条，请分批上传。')
+   with io.TextIOWrapper(io.BytesIO(content),encoding='utf-8-sig',newline='') as stream:
+    records=tabular_rows(csv.reader(stream,strict=True),'CSV',csv_preview=preview)
+  except UnicodeDecodeError:raise ValueError('CSV请保存为UTF-8编码后上传。')
   except csv.Error:raise ValueError('CSV引号或分隔符不正确。')
-  return tabular_rows(table,'CSV'),'统一字段CSV',[r[:8] for r in table[:9]],unit
+  return records,'统一字段CSV',preview,unit
  if not filename.lower().endswith('.xlsx'):raise ValueError('仅支持.xlsx与UTF-8编码的.csv。')
  try:
   with zipfile.ZipFile(io.BytesIO(content)) as archive:
@@ -80,7 +133,11 @@ def read_source(content:bytes,filename:str,unit='mt'):
  workbook=openpyxl.load_workbook(io.BytesIO(content),read_only=True,data_only=True)
  try:
   years=[s for s in workbook.sheetnames if len(s)==4 and s.isdigit()]
-  if years and province_name(workbook[years[0]].cell(1,3).value):
+  header=next(workbook[years[0]].iter_rows(min_row=1,max_row=1,max_col=100,values_only=True),()) if years else ()
+  # A normal tabular sheet can also be named after a year and have extra columns.
+  labels={str(v).strip().lower() for v in header if v is not None}
+  tabular=all(labels.intersection(ALIASES[k]) for k in ('province','year','total_mt'))
+  if not tabular and any(province_name(p) for p in header[2:]):
    notes=workbook['NOTE'].values if 'NOTE' in workbook else ()
    if not any('Mt' in str(v) or '百万吨' in str(v) for row in notes for v in row):raise ValueError('年度清单没有找到Mt单位说明，无法确认单位。')
    records=[];preview=[]
@@ -89,9 +146,10 @@ def read_source(content:bytes,filename:str,unit='mt'):
     # Reading the six needed rows once avoids repeated streaming reads.
     top=list(sheet.iter_rows(min_row=1,max_row=8,max_col=100,values_only=True))
     if len(top)<6 or 'Total apparent CO2 emissions' not in str(top[5][0]):raise ValueError(f'{name}年总量行与模板不符，请核对第6行。')
+    part_rows=annual_part_rows(top,name)
     for c in range(2,len(top[0])):
-     if top[0][c] is None or not str(top[0][c]).strip():continue
-     vals={k:top[r][c] for k,r in zip(PARTS,[1,2,3,4])}
+     if not any(row[c] is not None and str(row[c]).strip() for row in top[:6]):continue
+     vals={k:top[r][c] for k,r in part_rows.items()}
      records.append({'province':top[0][c],'year':name,'total_mt':top[5][c],**vals,'source_sheet':name,'source_row':6,'source_column':openpyxl.utils.get_column_letter(c+1)})
     if not preview:preview=[list(r[:8]) for r in top]
     if len(records)>MAX_ROWS:raise ValueError('记录超过50,000条。')
@@ -99,28 +157,77 @@ def read_source(content:bytes,filename:str,unit='mt'):
   sheet=workbook[workbook.sheetnames[0]]
   preview=[]
   records=tabular_rows(excel_rows(sheet,preview),sheet.title)
+  # An exported repair workbook always holds Mt, even if its source was in tonnes.
+  if (sheet.title==REPAIR_SHEET and REPAIR_NOTES in workbook.sheetnames
+      and workbook[REPAIR_NOTES]['A1'].value==REPAIR_MARK):
+   return records,'省年补录工作簿',preview,'mt'
   return records,'统一字段Excel',preview,unit
  finally:workbook.close()
+
+def duplicate_reference(group):
+ """Select one representative or return None if any reported values conflict."""
+ first=group[0]
+ if len(group)==1:return first
+ parts=_PART_VALUES(first)
+ same=True
+ for row in group:
+  if _PART_VALUES(row)!=parts:return None
+  if row['total_mt']!=first['total_mt']:same=False
+ if same:return first
+ # Compare with one *reported* total, never transitively via a derived value.
+ # This bound only covers floating-point arithmetic, not the balance tolerance.
+ reported=next((r for r in group if not r.get('_derived')),None)
+ if reported is None:return None
+ for row in group:
+  a,b=reported['total_mt'],row['total_mt']
+  if a==b:continue
+  if not row.get('_derived') or min(a,b)==0 or abs(a-b)>4*math.ulp(max(a,b)):
+   return None
+ return reported
 
 def clean_records(raw,unit='mt',*,scope=None):
  if unit not in ['mt','tonnes']:raise ValueError('请选择有效排放单位。')
  units_per_mt=1_000_000 if unit=='tonnes' else 1
- groups={};issues=[];changes={'renamed':0,'derived':0,'converted':0,'exact_duplicates':0,'conflicts':0}
+ groups={};issues=[];changes={'renamed':0,'derived':0,'converted':0,'exact_duplicates':0,'derived_duplicates':0,'conflicts':0}
+ # Bounded to this call. Do not retain uploaded strings across Streamlit sessions.
+ names={}
+ years={}
  def issue(r,reason):issues.append({'province':str(r.get('province') or ''),'year':str(r.get('year') or ''),'source_sheet':r.get('source_sheet',''),'source_row':r.get('source_row'),'source_column':r.get('source_column'),'reason':reason})
  for r in raw:
-  province=province_name(r.get('province'))
+  if r.get('_row_issue'):issue(r,r['_row_issue']);continue
+  original=str(r.get('province') or '').strip()
+  province=names.get(original)
+  if province is None:
+   province=province_name(original)
+   if province and len(names)<128:names[original]=province
   if not province:issue(r,'省名无法对应34个省级地区');continue
-  year=number(r.get('year'))
-  if year is None or not math.isfinite(year) or year!=int(year) or not 1900<=year<=2100:issue(r,'年份不是1900—2100之间的整数');continue
-  if scope is not None:scope.add((province,int(year)))
-  vals={k:number(r.get(k)) for k in NUMERIC}
-  if any(v is not None and (not math.isfinite(v) or v<0) for v in vals.values()):issue(r,'排放量含无效数字或负数');continue
-  complete=all(vals[k] is not None for k in PARTS)
-  if complete:
-   parts_total=sum(vals[k] for k in PARTS)
+  token=r.get('year')
+  year=years.get(token) if isinstance(token,str) else None
+  if year is None:
+   value=number(token,grouping=False)
+   if value is None or not 1900<=value<=2100 or not value.is_integer():
+    issue(r,'年份不是1900—2100之间的整数');continue
+   year=int(value)
+   if isinstance(token,str) and len(years)<256:years[token]=year
+  pair=(province,year)
+  if scope is not None:scope.add(pair)
+  vals={}
+  for key in NUMERIC:
+   token=r.get(key)
+   value=number(token) if token is not None else None
+   if value is not None and (not math.isfinite(value) or value<0):
+    issue(r,f'{key} 含无效数字或负数。请核对小数点和千分位分组')
+    break
+   vals[key]=value
+  if len(vals)!=len(NUMERIC):
+   continue
+  derived=vals['total_mt'] is None
+  parts=_PART_VALUES(vals)
+  if None not in parts:
+   parts_total=sum(parts)
    if not math.isfinite(parts_total):
     issue(r,'四项之和超出有效数字范围');continue
-   if vals['total_mt'] is None:
+   if derived:
     vals['total_mt']=parts_total;changes['derived']+=1
    # Compare in input units. The absolute tolerance is one tonne in both formats.
    tolerance=max(1e-6*units_per_mt,vals['total_mt']*1e-6)
@@ -131,18 +238,33 @@ def clean_records(raw,unit='mt',*,scope=None):
     issue(r,'四项之和与总量不一致');continue
   elif vals['total_mt'] is None:
    issue(r,'总量缺失且分项不完整，未填0');continue
-  if str(r.get('province')).strip()!=province:changes['renamed']+=1
+  if original!=province:changes['renamed']+=1
   if units_per_mt!=1:changes['converted']+=1
-  item={'province':province,'province_code':CODE_MAP[province],'year':int(year),**{k:v/units_per_mt if v is not None else None for k,v in vals.items()},**{k:r.get(k) for k in ['source_sheet','source_row','source_column']}}
-  groups.setdefault((province,int(year)),[]).append(item)
+  item={'province':province,'province_code':CODE_MAP[province],'year':year,**vals,
+        'source_sheet':r.get('source_sheet'),'source_row':r.get('source_row'),'source_column':r.get('source_column')}
+  if derived:item['_derived']=True
+  groups.setdefault(pair,[]).append(item)
  records=[]
  for group in groups.values():
-  if any(any(r[k]!=group[0][k] for k in NUMERIC) for r in group[1:]):
+  kept=duplicate_reference(group)
+  if kept is None:
    changes['conflicts']+=len(group)
    for r in group:issue(r,'同省同年数值冲突，整组隔离')
-  else:
-   records.append(group[0]);changes['exact_duplicates']+=len(group)-1
-   for r in group[1:]:issue(r,'完全重复，保留一条')
+   continue
+  for row in group:
+   if row is kept:continue
+   if row['total_mt']==kept['total_mt']:
+    changes['exact_duplicates']+=1
+    issue(row,'完全重复，保留一条')
+   else:
+    changes['derived_duplicates']+=1
+    issue(row,'分项相同且派生总量仅有舍入差，保留原填总量')
+  # Convert after comparison so rounding during conversion cannot mask a conflict.
+  kept.pop('_derived',None)
+  if units_per_mt!=1:
+   for key in NUMERIC:
+    if kept[key] is not None:kept[key]/=units_per_mt
+  records.append(kept)
  records.sort(key=lambda r:(r['province_code'],r['year']))
  return records,issues,changes
 
@@ -205,11 +327,13 @@ def diagnose(raw,scope,records,issues,changes):
  lookup={(r['province'],r['year']):r for r in records}
  regions=sorted({p for p,y in scope},key=CODE_MAP.get)
  years=[y for p,y in scope]
- coverage=[]
+ coverage=[];gaps=[]
  if years:
   for year in range(min(years),max(years)+1):
    missing=[p for p in regions if (p,year) not in scope]
    rejected=[p for p in regions if (p,year) in scope and (p,year) not in lookup]
+   gaps.extend({'province':p,'year':year,'status':status}
+               for status,provinces in [('未提供',missing),('未保留',rejected)] for p in provinces)
    coverage.append({'年份':year,'保留地区数':len(regions)-len(missing)-len(rejected),
                     '未提供':'、'.join(missing) or '—','有记录但未保留':'、'.join(rejected) or '—'})
  jumps=[]
@@ -221,11 +345,14 @@ def diagnose(raw,scope,records,issues,changes):
   jumps.append({'地区':row['province'],'年份':row['year'],'上年总量':previous['total_mt'],'当年总量':row['total_mt'],
                 '同比（%）':round(growth,2),'原表':row['source_sheet'],'位置':f"{row['source_column'] or ''}{row['source_row']}"})
  expected=len(regions)*len(coverage)
- return {'retention_pct':100*len(records)/len(raw),'missing_total':sum(number(r.get('total_mt')) is None for r in raw),
+ malformed=sum('_row_issue' in r for r in raw)
+ missing=sum((r.get('total_mt') is None or str(r['total_mt']).strip().lower() in _MISSING)
+             for r in raw if '_row_issue' not in r)
+ return {'retention_pct':100*len(records)/len(raw),'missing_total':missing,'malformed_csv':malformed,
          'incomplete_parts':sum(any(r[k] is None for k in PARTS) for r in records),
-         'duplicates':changes['exact_duplicates'],'conflicts':changes['conflicts'],
+         'duplicates':changes['exact_duplicates']+changes['derived_duplicates'],'conflicts':changes['conflicts'],
          'regions':regions,'expected':expected,'absent':expected-len(scope),'rejected':len(scope)-len(records),
-         'coverage':coverage,'reasons':sorted(reasons.values(),key=lambda r:-r['条数']),'jumps':jumps}
+         'coverage':coverage,'gaps':gaps,'reasons':sorted(reasons.values(),key=lambda r:-r['条数']),'jumps':jumps}
 
 def process_file(content:bytes,filename:str,unit='mt'):
  start=time.perf_counter();raw,kind,preview,actual_unit=read_source(content,filename,unit);read_end=time.perf_counter()

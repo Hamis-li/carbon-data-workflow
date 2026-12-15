@@ -6,9 +6,85 @@ import openpyxl
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from pipeline import process_file,clean_records,analyse,province_name,with_growth_threshold,build_exports
 from quality import quality_html
+from repair_book import repair_book
 from research import comparison_rows
 ROOT=Path(__file__).resolve().parents[1]
 class PipelineTests(unittest.TestCase):
+ def test_heatmap_reserves_empty_years_and_regions_with_only_rejected_rows(self):
+  from charts import heatmap
+  source=process_file(b'province,year,total_mt\nBeijing,2020,0\nBeijing,2022,8\nHebei,2023,-5\n','gaps.csv')
+  plot=heatmap(source['records'],{'features':source['analysis']['features'],'provinces':['北京','河北'],'years':[2020,2022,2023]}).data[0]
+  self.assertEqual(list(plot.x),[2020,2021,2022,2023])
+  self.assertEqual(list(plot.y),['北京','河北'])
+  self.assertEqual([list(row) for row in plot.z],[[0,None,8,None],[None]*4])
+  self.assertFalse(plot.connectgaps)
+
+ def test_repair_workbook_keeps_zeros_and_rechecks_partial_and_full_edits(self):
+  result=process_file((ROOT/'data/gaps-example.csv').read_bytes(),'gaps.csv')
+  self.assertEqual(result['quality']['gaps'],[
+   {'province':'北京','year':2021,'status':'未提供'},
+   {'province':'天津','year':2021,'status':'未保留'}])
+  book=openpyxl.load_workbook(io.BytesIO(repair_book(result)))
+  sheet=book.active
+  self.assertEqual(sheet.max_row,10)
+  self.assertEqual(list(sheet.values)[1:3],[
+   ('北京',2021,None,None,None,None,None,'未提供',None),
+   ('天津',2021,None,None,None,None,None,'未保留','第 5 行')])
+  self.assertEqual(sheet['C4'].value,0)
+  self.assertIn(result['file']['sha256'],[c.value for c in book['补录说明']['B']])
+  for total,kept in [(None,7),(-1,7),(5,8)]:
+   sheet['C2']=total
+   buf=io.BytesIO();book.save(buf)
+   edited=process_file(buf.getvalue(),'corrected.xlsx')
+   self.assertEqual(edited['summary']['kept'],kept)
+   self.assertEqual(edited['quality']['rejected'],9-kept)
+  for col,value in zip('DEFG',[1,2,3,7]):sheet[f'{col}3']=value
+  buf=io.BytesIO();book.save(buf)
+  edited=process_file(buf.getvalue(),'corrected.xlsx')
+  self.assertEqual(edited['summary'],{'input':9,'kept':9,'excluded':0})
+  self.assertEqual(edited['quality']['gaps'],[])
+  self.assertEqual([r['total_mt'] for r in edited['records']],[0,5,18,12,13,14,15,16,17])
+
+ def test_repair_workbook_normalizes_tonnes_once_and_never_copies_untrusted_metadata(self):
+  header=['province','year','total_mt','coal_mt','oil_mt','gas_mt','cement_mt']
+  raw=self.streaming_excel([header,['北京',2021,3500000,1000000,500000,2000000,0],
+                            ['Tianjin','2021.0',1],['天津',2021,2],['unknown',2021,3]],name='=1+5')
+  source=process_file(raw,'=1+6.xlsx','tonnes')
+  buf=repair_book(source)
+  book=openpyxl.load_workbook(io.BytesIO(buf))
+  self.assertEqual(book.active.max_row,3)
+  self.assertEqual(book.active['I2'].value,'第 3 行、第 4 行')
+  self.assertFalse(any(c.data_type=='f' for sheet in book for row in sheet for c in row))
+  self.assertFalse(any('=1+' in str(c.value) for sheet in book for row in sheet for c in row))
+  reloaded=process_file(buf,'edited.xlsx','tonnes')
+  self.assertEqual(reloaded['file']['input_unit'],'mt')
+  self.assertEqual(reloaded['changes']['converted'],0)
+  row=reloaded['records'][0]
+  self.assertEqual([row[k] for k in header[2:]],[3.5,1,0.5,2,0])
+  # A similarly named sheet in an unrelated workbook must respect the user's selection.
+  raw=self.streaming_excel([header,['北京',2021,3500000]],name=book.active.title)
+  self.assertEqual(process_file(raw,'user.xlsx','tonnes')['records'][0]['total_mt'],3.5)
+
+ def test_repair_workbook_handles_all_invalid_and_full_calendar(self):
+  source=process_file(b'province,year,total_mt\nBeijing,2020,-1\nTianjin,2022,-5\n','bad.csv')
+  self.assertEqual(source['records'],[])
+  sheet=openpyxl.load_workbook(io.BytesIO(repair_book(source))).active
+  self.assertEqual(sheet.max_row,7)
+  self.assertEqual([row[1] for row in list(sheet.values)[1:]],[2020,2020,2021,2021,2022,2022])
+  self.assertTrue(all(cell.value is None for cell in sheet['C'][1:]))
+
+ def test_mixed_year_tokens_and_repeated_names_preserve_source_rows(self):
+  raw=[{'province':p,'year':y,'total_mt':'12.5','source_row':i}
+       for i,(p,y) in enumerate([('Beijing','2021'),('北京','2021.0'),('Beijing',2022.0),
+                                 ('Beijing','20 21'),('北京','2021'),('上海',float('nan')),
+                                 ('上海',2022.2),('上海','2022')],2)]
+  records,issues,changes=clean_records(raw)
+  self.assertEqual([(r['province'],r['year'],r['source_row']) for r in records],
+                   [('北京',2021,2),('北京',2022,4),('上海',2022,9)])
+  self.assertEqual(changes['exact_duplicates'],2)
+  self.assertEqual(changes['renamed'],2)
+  self.assertCountEqual([i['source_row'] for i in issues],[3,5,6,7,8])
+
  def streaming_excel(self,rows,name='数据',annual=False):
   wb=openpyxl.Workbook(write_only=True)
   if annual:wb.create_sheet('NOTE').append(['单位 Mt'])
@@ -184,6 +260,149 @@ class PipelineTests(unittest.TestCase):
  def test_bad_input(self):
   with self.assertRaises(ValueError):process_file(b'wrong,header\n1,2','bad.csv')
   with self.assertRaises(ValueError):process_file(b'a'*4000000,'huge.csv')
+
+class InputIntegrityTests(unittest.TestCase):
+ def test_csv_fields_do_not_shift_and_positions_use_physical_start_lines(self):
+  data=('province,year,total_mt,note\r\n'
+        'Beijing,2020,1230,"含逗号,还有\r\n一行备注"\r\n'
+        'Beijing,2021,1,234.5,备注\r\n'
+        'Beijing,2022,"1,234.5",备注\r\n'
+        'Beijing,2023,1,234,\r\n'
+        'Tianjin,2020,0\r\n')
+  result=process_file(data.encode('utf-8-sig'),'table.csv')
+  self.assertEqual(result['summary'],{'input':5,'kept':3,'excluded':2})
+  self.assertEqual([r['total_mt'] for r in result['records']],[1230,1234.5,0])
+  self.assertEqual([r['source_row'] for r in result['records']],[2,5,7])
+  self.assertEqual([r['source_row'] for r in result['issues']],[4,6])
+  self.assertTrue(all('双引号' in r['reason'] for r in result['issues']))
+  q=result['quality']
+  self.assertEqual((q['malformed_csv'],q['missing_total'],q['jumps']),(2,0,[]))
+  self.assertIn('有 2 条 CSV',quality_html(result).decode())
+  archive,_=build_exports(result)
+  with zipfile.ZipFile(io.BytesIO(archive)) as z:
+   errors=list(csv.DictReader(io.StringIO(z.read('问题清单.csv').decode('utf-8-sig'))))
+   self.assertEqual([r['source_row'] for r in errors],['4','6'])
+   self.assertTrue(all(r['province']==r['year']=='' for r in errors))
+
+ def test_csv_extra_fields_before_keys_do_not_affect_region_coverage(self):
+  data=b'total_mt,province,year\n1,234,Beijing,2021\n50,Tianjin,2022\n'
+  result=process_file(data,'table.csv')
+  self.assertEqual(result['quality']['regions'],['天津'])
+  self.assertEqual(result['quality']['expected'],1)
+  self.assertEqual(result['quality']['malformed_csv'],1)
+  self.assertNotIn('total_mt',result['raw_records'][0])
+
+ def test_numbers_require_valid_grouping_and_missing_is_distinct(self):
+  header='province,year,total_mt,coal_mt,oil_mt,gas_mt,cement_mt\n'
+  inputs=['"1,234.5"','2，345，000','1 200.5','+1.25e2','.75','1.']
+  data=header+''.join(f'Beijing,{2000+i},{v}\n' for i,v in enumerate(inputs))
+  result=process_file(data.encode(),'numbers.csv')
+  self.assertEqual([r['total_mt'] for r in result['records']],[1234.5,2345000,1200.5,125,.75,1])
+  for bad in ['"12,34"','"1,23,456"','"1,234，567"','1 2','1_000','1.2.3','1e309','-1','3，4']:
+   with self.subTest(bad=bad):
+    data=header+f'Beijing,2020,{bad},1,1,1,1\nTianjin,2020,,1,1,1,1\n'
+    result=process_file(data.encode(),'numbers.csv')
+    self.assertEqual(result['summary']['kept'],1)
+    self.assertEqual(result['quality']['missing_total'],1)
+    self.assertEqual(result['changes']['derived'],1)
+    self.assertIn('total_mt',result['issues'][0]['reason'])
+  data=header+'Beijing,20 22,5\nBeijing,"2,022",5\nBeijing,2022,5,3 4\n'
+  result=process_file(data.encode(),'numbers.csv')
+  self.assertEqual(result['summary']['kept'],0)
+  self.assertIn('coal_mt',result['issues'][2]['reason'])
+
+ def test_csv_stream_limits_preview_and_decoding_failures(self):
+  rows=['province,year,total_mt,a,b,c,d,e,f']+[f'Beijing,{2000+i},42,1,2,3,4,5,6' for i in range(12)]
+  content='\n'.join(rows).encode()
+  result=process_file(content,'preview.csv')
+  self.assertEqual(result['raw_preview'],[r.split(',')[:8] for r in rows[:9]])
+  with patch('pipeline.MAX_ROWS',12):
+   self.assertEqual(process_file(content,'preview.csv')['summary']['kept'],12)
+   with self.assertRaisesRegex(ValueError,'50,000'):
+    process_file(content+b'\nBeijing,2020,0','large.csv')
+  with self.assertRaisesRegex(ValueError,'UTF-8'):
+   process_file(content+b'\nBeijing,2020,0,'+b'x'*9000+b'\xff','decode.csv')
+  with self.assertRaisesRegex(ValueError,'引号'):
+   process_file(content+b'\nTianjin,2022,"3,000','bad.csv')
+
+ def annual_excel(self,second,missing_header=False):
+  book=openpyxl.Workbook()
+  book.active.title='NOTE'
+  book.active.append(['Unit: Mt'])
+  base=[['Fossil fuel','Raw coal total',20],[None,'Crude oil total',5],
+        [None,'Natural gas total',10],['Process','Cement',5]]
+  for year,parts in [('2020',base),('2021',second)]:
+   sheet=book.create_sheet(year)
+   sheet.append([None,'Items',None if missing_header else 'Beijing','Tianjin'])
+   for row in parts:sheet.append([*row,1])
+   sheet.append(['Total apparent CO2 emissions (mt)',None,40,4])
+  data=io.BytesIO()
+  book.save(data)
+  return data.getvalue()
+
+ def test_annual_parts_follow_labels_not_position(self):
+  from attribution import compare
+  parts=[['油','CRUDE   OIL TOTAL',5],[None,'Raw coal total',20],['水泥',None,5],['气',None,10]]
+  result=process_file(self.annual_excel(parts),'annual.xlsx')
+  self.assertEqual(result['summary']['kept'],4)
+  row=result['records'][1]
+  self.assertEqual([row[k] for k in ['coal_mt','oil_mt','gas_mt','cement_mt']],[20,5,10,5])
+  self.assertEqual([p['增加量'] for p in compare(result['records'],2020,2021)['sources']],[0]*4)
+
+ def test_annual_ambiguous_labels_are_rejected_with_location(self):
+  rest=[['油',None,5],['气',None,10],['水泥',None,5]]
+  for bad,reason in [(['煤','Crude oil total',20],'冲突'),(['油',None,20],'重复'),
+                     ([None,'unknown',20],'无法识别'),([None,None,20],'缺失')]:
+   with self.subTest(bad=bad),self.assertRaisesRegex(ValueError,f'2021年第2行.*{reason}'):
+    process_file(self.annual_excel([bad,*rest]),'annual.xlsx')
+
+ def test_annual_blank_province_with_data_is_reported(self):
+  parts=[['煤',None,20],['油',None,5],['气',None,10],['水泥',None,5]]
+  result=process_file(self.annual_excel(parts,missing_header=True),'annual.xlsx')
+  self.assertEqual(result['summary'],{'input':4,'kept':2,'excluded':2})
+  self.assertEqual([r['source_column'] for r in result['issues']],['C','C'])
+  self.assertTrue(all('C6' in row['位置示例'] for row in result['quality']['reasons']))
+
+ def test_tabular_year_sheet_with_a_region_named_metadata_column(self):
+  book=openpyxl.Workbook()
+  book.active.title='2022'
+  book.active.append(['province','year','total_mt','北京'])
+  book.active.append(['北京',2022,4,'备注'])
+  data=io.BytesIO()
+  book.save(data)
+  result=process_file(data.getvalue(),'table.xlsx')
+  self.assertEqual(result['file']['format'],'统一字段Excel')
+  self.assertEqual(result['records'][0]['total_mt'],4)
+
+ def test_derived_total_rounding_retains_reported_number_in_both_orders(self):
+  header='province,year,total_mt,coal_mt,oil_mt,gas_mt,cement_mt\n'
+  a='Beijing,2021,,0.1,0.2,0,0\n'
+  b='Beijing,2021,0.3,0.1,0.2,0,0\n'
+  for unit in ['mt','tonnes']:
+   for data,kept in [(a+b,3),(b+a,2)]:
+    with self.subTest(data=data,unit=unit):
+     result=process_file((header+data).encode(),'derived.csv',unit)
+     self.assertEqual(result['summary'],{'input':2,'kept':1,'excluded':1})
+     self.assertEqual(result['quality']['duplicates'],1)
+     self.assertEqual(result['changes']['derived_duplicates'],1)
+     self.assertEqual(result['changes']['exact_duplicates'],0)
+     self.assertIn('舍入差',result['issues'][0]['reason'])
+     row=result['records'][0]
+     self.assertEqual(row['source_row'],kept)
+     self.assertEqual(row['total_mt'],.3 if unit=='mt' else .3/1e6)
+     self.assertNotIn('_derived',row)
+
+ def test_derived_total_never_masks_real_disagreements(self):
+  base=dict(province='北京',year=2022,coal_mt=.1,oil_mt=.2,gas_mt=0,cement_mt=0)
+  for raw in [[base,dict(base,total_mt=.30000001)],
+              [base,dict(base,total_mt=.3),dict(base,total_mt=.1+.2)],
+              [base,dict(base,total_mt=.3,coal_mt=.10000001)]]:
+   with self.subTest(raw=raw):
+    records,issues,changes=clean_records(raw)
+    self.assertFalse(records)
+    self.assertEqual(len(issues),len(raw))
+    self.assertEqual(changes['conflicts'],len(raw))
+    self.assertEqual(changes['derived_duplicates'],0)
 
 class AttributionTests(unittest.TestCase):
  def test_single_region_trend_preserves_unobserved_years(self):

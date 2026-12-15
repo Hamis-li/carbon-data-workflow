@@ -22,15 +22,27 @@ def trend(records,province='全部'):
  values=[lookup[y].total_mt if y in lookup else None for y in years]
  coverage=[lookup[y].coverage if y in lookup else None for y in years]
  fig=go.Figure(go.Scatter(x=years,y=values,connectgaps=False,mode='lines+markers',line={'color':'#a96642','width':2.5},marker={'size':6},customdata=coverage,hovertemplate='%{x}年<br>%{y:,.2f} 百万吨<br>有值地区：%{customdata}个<extra></extra>'))
- fig=style(fig,'年度排放量变化' if province=='全部' else province+'的年度变化');fig.update_xaxes(title='年份',tickformat='d');fig.update_yaxes(title='已知地区排放合计 / 百万吨',rangemode='tozero');return fig
+ fig=style(fig,'年度排放量变化' if province=='全部' else province+'的年度变化');fig.update_xaxes(title='年份',tickformat='d',dtick=1 if len(years)<=15 else None);fig.update_yaxes(title='已知地区排放合计 / 百万吨',rangemode='tozero');return fig
 
 def ranking(records,year):
  df=pd.DataFrame(records);r=df[df.year==year].sort_values('total_mt',ascending=False).head(10).sort_values('total_mt')
  fig=go.Figure(go.Bar(x=r.total_mt.tolist(),y=r.province.tolist(),orientation='h',marker_color='#b47b55',text=[f'{v:,.1f}' for v in r.total_mt],textposition='outside',cliponaxis=False,hovertemplate='%{y}<br>%{x:,.2f} 百万吨<extra></extra>'));fig=style(fig,f'{year}年排放量前十位',480);fig.update_xaxes(title='表观排放量 / 百万吨',range=[0,max(r.total_mt.max()*1.2,1)]);return fig
 
 def heatmap(records,analysis):
- df=pd.DataFrame(records);order=[r['province'] for r in analysis['features']];order+= [p for p in analysis['provinces'] if p not in order];p=df.pivot(index='province',columns='year',values='total_mt').reindex(index=order,columns=analysis['years']);z=[[float(v) if pd.notna(v) else None for v in row] for row in p.values]
- fig=go.Figure(go.Heatmap(x=p.columns.tolist(),y=p.index.tolist(),z=z,colorscale=SCALE,zmin=0,hoverongaps=False,colorbar={'title':'百万吨','thickness':13},hovertemplate='%{y} %{x}年<br>%{z:,.2f} 百万吨<extra></extra>'));fig=style(fig,'各省各年的排放量',max(440,150+len(order)*22));fig.update_yaxes(autorange='reversed',showgrid=False);fig.update_xaxes(title='年份',tickformat='d');return fig
+ # Explicit null cells prevent adjacent colours stretching over a wholly missing year.
+ years=list(range(analysis['years'][0],analysis['years'][-1]+1))
+ order=[r['province'] for r in analysis['features']]
+ order.extend(p for p in analysis['provinces'] if p not in order)
+ lookup={(r['province'],r['year']):r['total_mt'] for r in records}
+ z=[[lookup.get((p,y)) for y in years] for p in order]
+ fig=go.Figure(go.Heatmap(x=years,y=order,z=z,colorscale=SCALE,zmin=0,
+       connectgaps=False,hoverongaps=False,colorbar={'title':'百万吨','thickness':13},
+       hovertemplate='%{y} %{x}年<br>%{z:,.2f} 百万吨<extra></extra>'))
+ fig=style(fig,'各省各年的排放量 · 灰色为缺测',max(440,150+len(order)*22))
+ fig.update_layout(plot_bgcolor='#d8d9d7')
+ fig.update_yaxes(autorange='reversed',showgrid=False)
+ fig.update_xaxes(title='年份',tickformat='d',dtick=1 if len(years)<=15 else None)
+ return fig
 
 def scatter(analysis,growth=None):
  if growth is not None:

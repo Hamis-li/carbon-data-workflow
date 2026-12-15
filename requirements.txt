@@ -1,4 +1,4 @@
-# Community Cloud release 2026.12.13: regional analysis and deferred exports.
+# Community Cloud release 2026.12.13: validated CSV columns and labelled Excel rows.
 # Keep these versions aligned with the local Docker image.
 streamlit==1.63.0
 plotly==6.6.0

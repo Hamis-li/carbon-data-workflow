@@ -6,12 +6,15 @@ def quality_sections(result):
     q = result['quality']
     counts = result['summary']
     changes = result['changes']
-    yield '清洗结果', [
+    lines = [
         f"输入 {counts['input']} 条，保留 {counts['kept']} 条，保留率 {q['retention_pct']:.1f}%。另列 {counts['excluded']} 条，每条只计首个处理原因。",
-        f"合并了 {q['duplicates']} 条完全重复记录，保留各组第一条。同一地区同年数值冲突时整组隔离，涉及 {q['conflicts']} 条。",
+        f"合并了 {q['duplicates']} 条重复记录。其中完全重复 {changes['exact_duplicates']} 条，派生总量仅有舍入差 {changes.get('derived_duplicates', 0)} 条。同一地区同年数值冲突时整组隔离，涉及 {q['conflicts']} 条。",
         f"输入中有 {q['missing_total']} 条缺少总量。去重前由四个分项补齐 {changes['derived']} 条，其余缺失不填零。",
         f"保留记录中有 {q['incomplete_parts']} 条缺少至少一个可选分项，含未提供分项列的记录。这些记录无法核对分项合计。",
-    ], []
+    ]
+    if q.get('malformed_csv'):
+        lines.append(f"有 {q['malformed_csv']} 条 CSV 记录超出表头列数。为防止错列，整行隔离，不参与地区年份覆盖和总量缺失统计。请检查千分位或备注中的逗号是否已用双引号包围。")
+    yield '清洗结果', lines, []
     yield '按原因和原表定位', [
         '每组最多列出 5 个位置。统一表按行号定位，年度清单按总量单元格定位。所有位置见问题清单 CSV。'
         if q['reasons'] else '没有需要合并或隔离的记录。'
